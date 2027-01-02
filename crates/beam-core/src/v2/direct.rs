@@ -2389,17 +2389,40 @@ mod tests {
 
         use std::os::fd::AsRawFd;
 
-        let (client, client_peer) = pair().await;
+        let (client, mut client_peer) = pair().await;
         let (target, mut target_peer) = pair().await;
-        // Force the capped target->client direction to block in its final
-        // drain after reaching max_writes.
+        // Keep the capped target->client direction blocked in its final drain:
+        // its send buffer and the peer's receive buffer are both small, and
+        // the peer never reads.
         beam_sys::set_socket_send_buffer(client.as_raw_fd(), 4 * 1024).unwrap();
+        beam_sys::set_socket_recv_buffer(client_peer.as_raw_fd(), 4 * 1024).unwrap();
         let target_addr = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
         let huge = HugeTargetTable::new();
+
+        // Feed the target->client direction until it reaches the cap and
+        // blocks, then reset the target peer. The capped direction has
+        // read_done=true and only waits on its sink, so it stays blocked.
+        let (reset_tx, reset_rx) = tokio::sync::oneshot::channel::<()>();
         let writer = tokio::spawn(async move {
-            let _ = target_peer.write_all(&vec![0x5a_u8; 4 * 1024 * 1024]).await;
-            target_peer
+            let chunk = [0x5a_u8; 64 * 1024];
+            let reset = reset_rx;
+            tokio::pin!(reset);
+            loop {
+                tokio::select! {
+                    _ = &mut reset => {
+                        let _ = target_peer.set_zero_linger();
+                        drop(target_peer);
+                        return true;
+                    }
+                    result = target_peer.write_all(&chunk) => {
+                        if result.is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
         });
+
         let relay = super::run_ktls_direct_relay_with_limit(
             client,
             target,
@@ -2409,12 +2432,20 @@ mod tests {
             128 * 1024,
             &huge,
         );
-        // Let the capped direction reach its limit and block in the final
-        // drain, then reset the client peer so the sibling direction errors.
-        let reset = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = client_peer.set_zero_linger();
-            drop(client_peer);
+        let trigger = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            reset_tx.send(()).expect("writer reset channel");
+            assert!(
+                writer.await.expect("writer task"),
+                "writer must reset target peer"
+            );
+            // Wake the uncapped client->target direction so its splice to the
+            // reset target fails with an I/O error while the capped direction
+            // is still blocked on the client sink.
+            client_peer
+                .write_all(&[0x01])
+                .await
+                .expect("client trigger byte");
         };
         let relay_done = async {
             let relay_start = std::time::Instant::now();
@@ -2422,21 +2453,20 @@ mod tests {
             (outcome, relay_start.elapsed())
         };
         let ((outcome, relay_elapsed), ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(relay_done, reset)
+            tokio::join!(relay_done, trigger)
         })
         .await
         .expect("sibling-error relay must finish promptly");
         assert_eq!(outcome, KtlsRelayOutcome::RecordLimit);
         assert!(huge.is_huge(&target_addr));
         assert!(
-            relay_elapsed >= Duration::from_millis(80),
-            "capped drain must block until the sibling reset, not finish early: {relay_elapsed:?}"
+            relay_elapsed >= Duration::from_millis(140),
+            "capped drain must remain blocked until the sibling target reset: {relay_elapsed:?}"
         );
         assert!(
             relay_elapsed < Duration::from_secs(1),
             "sibling error must trigger RecordLimit before the 5 s shutdown timeout: {relay_elapsed:?}"
         );
-        writer.abort();
     }
 
     #[tokio::test]
