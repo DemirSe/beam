@@ -7,117 +7,17 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use serde::Deserialize;
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Validated beam configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// v1 listener configuration; `None` for a v2-only server.
-    pub server: Option<ServerConfig>,
-    /// The single v1 VLESS user; `None` for a v2-only server.
-    pub user: Option<UserConfig>,
-    /// v1 REALITY authentication material and cover destination; `None` for a v2-only server.
-    pub reality: Option<RealityConfig>,
     /// Logging configuration.
     pub log: LogConfig,
     /// Resource limits and timeouts.
     pub limits: LimitsConfig,
-    /// Optional side-by-side or v2-only Beam v2 listener configuration.
-    pub v2: Option<V2Config>,
-}
-
-/// Listener configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerConfig {
-    /// Address the server binds and listens on.
-    pub listen: SocketAddr,
-    /// Whether outbound target dials may use loopback, private, link-local, or
-    /// unspecified addresses. Defaults to false (fail-closed).
-    pub allow_private_egress: bool,
-}
-
-/// The single configured VLESS user.
-#[derive(Clone, PartialEq, Eq)]
-pub struct UserConfig {
-    /// User UUID. Redacted in `Debug` output.
-    pub id: Uuid,
-    /// VLESS flow.
-    pub flow: Flow,
-}
-
-impl fmt::Debug for UserConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UserConfig")
-            .field("id", &Redacted)
-            .field("flow", &self.flow)
-            .finish()
-    }
-}
-
-/// Supported VLESS flows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
-    /// XTLS Vision.
-    XtlsRprxVision,
-}
-
-impl Flow {
-    /// The value used on the wire and in the configuration file.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::XtlsRprxVision => "xtls-rprx-vision",
-        }
-    }
-}
-
-impl fmt::Display for Flow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// REALITY configuration.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RealityConfig {
-    /// X25519 private key. Redacted in `Debug` output and zeroized on drop.
-    pub private_key: Zeroizing<[u8; 32]>,
-    /// Accepted short IDs as lowercase or uppercase hexadecimal strings.
-    pub short_ids: Vec<String>,
-    /// Accepted SNI values.
-    pub server_names: Vec<String>,
-    /// Cover destination.
-    pub dest: HostPort,
-}
-
-impl fmt::Debug for RealityConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RealityConfig")
-            .field("private_key", &Redacted)
-            .field("short_ids", &RedactedList(self.short_ids.len()))
-            .field("server_names", &self.server_names)
-            .field("dest", &self.dest)
-            .finish()
-    }
-}
-
-/// A validated host and port pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostPort {
-    /// Host name or IP literal. IPv6 literals are stored without brackets.
-    pub host: String,
-    /// Port in the range `1..=65535`.
-    pub port: u16,
-}
-
-impl fmt::Display for HostPort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.host.contains(':') {
-            write!(f, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(f, "{}:{}", self.host, self.port)
-        }
-    }
+    /// Beam v2 listener configuration.
+    pub v2: V2Config,
 }
 
 /// Logging configuration.
@@ -166,14 +66,8 @@ impl fmt::Display for LogLevel {
 pub struct LimitsConfig {
     /// Maximum concurrent connections.
     pub max_connections: u32,
-    /// Maximum concurrent UDP destinations.
-    pub max_udp_destinations: u32,
     /// Maximum pre-auth handshakes from one source address.
     pub max_preauth_per_ip: u32,
-    /// Maximum process-wide XUDP sessions (active and retained).
-    pub max_xudp_sessions: u32,
-    /// Best-effort per-session XUDP UDP receive buffer request.
-    pub xudp_recv_buffer_bytes: u32,
     /// Listener backlog passed to `listen(2)`.
     pub listen_backlog: u32,
     /// Graceful shutdown drain in milliseconds.
@@ -184,7 +78,7 @@ pub struct LimitsConfig {
     pub idle_timeout_ms: u64,
 }
 
-/// Optional side-by-side Beam v2 listener configuration.
+/// Beam v2 listener configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2Config {
     /// Address the Beam v2 listener binds and listens on.
@@ -224,16 +118,9 @@ impl fmt::Debug for V2UserConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawConfig {
-    #[serde(default)]
-    pub(crate) server: Option<RawServer>,
-    #[serde(default)]
-    pub(crate) user: Option<RawUser>,
-    #[serde(default)]
-    pub(crate) reality: Option<RawReality>,
     pub(crate) log: RawLog,
     pub(crate) limits: RawLimits,
-    #[serde(default)]
-    pub(crate) v2: Option<RawV2>,
+    pub(crate) v2: RawV2,
 }
 
 #[derive(Deserialize)]
@@ -272,31 +159,6 @@ fn default_v2_replay_window_secs() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawServer {
-    pub(crate) listen: String,
-    #[serde(default)]
-    pub(crate) allow_private_egress: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RawUser {
-    pub(crate) id: String,
-    pub(crate) flow: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RawReality {
-    #[serde(deserialize_with = "deserialize_secret")]
-    pub(crate) private_key: Zeroizing<String>,
-    pub(crate) short_ids: Vec<String>,
-    pub(crate) server_names: Vec<String>,
-    pub(crate) dest: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RawLog {
     pub(crate) level: String,
 }
@@ -305,13 +167,8 @@ pub(crate) struct RawLog {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawLimits {
     pub(crate) max_connections: u32,
-    pub(crate) max_udp_destinations: u32,
     #[serde(default = "default_max_preauth_per_ip")]
     pub(crate) max_preauth_per_ip: u32,
-    #[serde(default = "default_max_xudp_sessions")]
-    pub(crate) max_xudp_sessions: u32,
-    #[serde(default = "default_xudp_recv_buffer_bytes")]
-    pub(crate) xudp_recv_buffer_bytes: u32,
     #[serde(default = "default_listen_backlog")]
     pub(crate) listen_backlog: u32,
     #[serde(default = "default_shutdown_drain_ms")]
@@ -322,14 +179,6 @@ pub(crate) struct RawLimits {
 
 fn default_max_preauth_per_ip() -> u32 {
     128
-}
-
-fn default_max_xudp_sessions() -> u32 {
-    256
-}
-
-fn default_xudp_recv_buffer_bytes() -> u32 {
-    128 * 1024
 }
 
 fn default_listen_backlog() -> u32 {
@@ -352,13 +201,5 @@ struct Redacted;
 impl fmt::Debug for Redacted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
-    }
-}
-
-struct RedactedList(usize);
-
-impl fmt::Debug for RedactedList {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<redacted; {} entries>", self.0)
     }
 }

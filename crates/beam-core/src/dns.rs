@@ -1,5 +1,5 @@
 //! Bounded DNS lookups with a short-lived positive cache and in-flight
-//! coalescing, shared by the TCP dial and XUDP paths.
+//! coalescing, shared by the v2 TCP and UDP paths.
 //!
 //! `tokio::net::lookup_host` runs `getaddrinfo` on the blocking pool. A caller
 //! timeout cancels only the caller's wait: the blocking job keeps running
@@ -27,7 +27,7 @@ use tokio::time::{Instant, timeout_at};
 
 /// Blocking resolver jobs allowed to run at the same time process-wide.
 ///
-/// The TCP dial and XUDP share this budget. It is small enough
+/// The v2 TCP and UDP paths share this budget. It is small enough
 /// that a resolver outage leaves blocking threads for relay work, and large
 /// enough for a browser's parallel connection burst.
 const MAX_CONCURRENT_JOBS: usize = 32;
@@ -645,28 +645,6 @@ pub(crate) async fn hold_all_permits_for_test() -> tokio::sync::OwnedSemaphorePe
         .acquire_many_owned(MAX_CONCURRENT_JOBS as u32)
         .await
         .expect("the DNS admission limiter is open")
-}
-
-/// Inserts a positive entry directly into the unified DNS cache for isolated
-/// tests.
-#[cfg(all(test, unix))]
-pub(crate) fn insert_cached_for_test(host: &str, ips: Vec<IpAddr>) {
-    let c = cache();
-    let mut state = c.lock_state();
-    let now = Instant::now();
-    let fresh_until = now + c.ttl;
-    let stale_until = fresh_until + c.stale_ttl;
-    DnsCache::insert_positive(
-        &mut state,
-        c.max_entries,
-        host.to_ascii_lowercase(),
-        CacheEntry {
-            ips,
-            fresh_until,
-            stale_until,
-            next_refresh_at: fresh_until,
-        },
-    );
 }
 
 #[cfg(test)]

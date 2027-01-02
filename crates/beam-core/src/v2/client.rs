@@ -27,7 +27,7 @@ use super::frame::{
 };
 use super::socket_budget::{SocketBudget, SocketBudgetGuard};
 use super::{AUTH_KEY_LEN, NONCE_LEN, PROTOCOL_VERSION};
-pub use crate::client::SocketProtector;
+pub use crate::socket::SocketProtector;
 
 /// Tight upper bound for pre-auth `AuthAck` frames.
 const MAX_AUTH_FRAME_LEN: usize = 128;
@@ -47,15 +47,14 @@ pub const DEFAULT_MAX_STREAMS_PER_LANE: usize = 128;
 /// Hard upper bound for [`V2ClientConfig::max_streams_per_lane`].
 pub const MAX_STREAMS_PER_LANE: usize = 512;
 
-/// Pre-connect upstream MSS clamp for Android production and Linux tests,
-/// matching the v1 client.
+/// Pre-connect upstream MSS clamp for Android production and Linux tests.
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 const UPSTREAM_TCP_MSS: u16 = 1400;
 
-/// Default upstream `TCP_USER_TIMEOUT` matching the v1 client default.
+/// Default upstream `TCP_USER_TIMEOUT`.
 const UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Initial upstream `TCP_NOTSENT_LOWAT` matching the v1 Linux/Android client.
+/// Initial upstream `TCP_NOTSENT_LOWAT`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UPSTREAM_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
 /// Effective Control receive window (kernel doubles the request).
@@ -397,7 +396,7 @@ impl V2Session {
             .first()
             .copied();
         let tfo_breaker_armed =
-            channel != ChannelKind::Direct && crate::client::tfo_enabled_for_dial(addrs.len());
+            channel != ChannelKind::Direct && crate::socket::tfo_enabled_for_dial(addrs.len());
         let attempt_config = Arc::new(AttemptConfig::from_client_config(
             config,
             primary_addr,
@@ -423,7 +422,7 @@ impl V2Session {
                     let tfo_timeout_recorded = Arc::clone(&tfo_timeout_recorded);
                     let primary_attempt_finished = Arc::clone(&primary_attempt_finished);
                     let extra_frame = extra_frame.clone();
-                    let candidate_tfo = crate::client::tfo_for_candidate(
+                    let candidate_tfo = crate::socket::tfo_for_candidate(
                         attempt_config.tfo_breaker_armed,
                         attempt_config.primary_addr,
                         addr,
@@ -474,7 +473,7 @@ impl V2Session {
                                     && is_timeout_error(&error)
                                     && !tfo_timeout_recorded.swap(true, Ordering::AcqRel)
                                 {
-                                    crate::client::record_tfo_dial_timeout();
+                                    crate::socket::record_tfo_dial_timeout();
                                 }
                                 *last_error
                                     .lock()
@@ -507,20 +506,20 @@ impl V2Session {
 
         match dial_result {
             Ok((winner_addr, session)) => {
-                if crate::client::tfo_for_candidate(tfo_breaker_armed, primary_addr, winner_addr) {
-                    crate::client::record_tfo_dial_success();
+                if crate::socket::tfo_for_candidate(tfo_breaker_armed, primary_addr, winner_addr) {
+                    crate::socket::record_tfo_dial_success();
                 } else if should_record_pending_tfo_timeout(
                     tfo_breaker_armed,
                     &primary_attempt_finished,
                     &tfo_timeout_recorded,
                 ) {
-                    crate::client::record_tfo_dial_timeout();
+                    crate::socket::record_tfo_dial_timeout();
                 }
                 Ok(session)
             }
             Err(crate::happy_eyeballs::HappyEyeballsError::Timeout) => {
                 if tfo_breaker_armed && !tfo_timeout_recorded.swap(true, Ordering::AcqRel) {
-                    crate::client::record_tfo_dial_timeout();
+                    crate::socket::record_tfo_dial_timeout();
                 }
                 Err(V2ClientError::Timeout)
             }
@@ -1135,7 +1134,7 @@ async fn connect_tcp_candidate(
     // Direct needs a connected socket before attaching the kTLS ULP.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let enable_tcp_fastopen = channel != ChannelKind::Direct
-        && crate::client::tfo_for_candidate(config.tfo_breaker_armed, config.primary_addr, addr);
+        && crate::socket::tfo_for_candidate(config.tfo_breaker_armed, config.primary_addr, addr);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if enable_tcp_fastopen
         && let Err(err) = beam_sys::socket::set_tcp_fastopen_connect(raw_socket(&socket), true)
@@ -1367,7 +1366,7 @@ mod tests {
     fn v2_tfo_breaker_disables_after_timeouts_and_rearms_after_cooldown() {
         use std::sync::atomic::{AtomicU32, AtomicU64};
 
-        use crate::client::{
+        use crate::socket::{
             TFO_COOLDOWN_MS, record_tfo_success_at, record_tfo_timeout_at, tfo_allowed_at,
             tfo_for_candidate,
         };
@@ -1417,7 +1416,7 @@ mod tests {
     fn fallback_win_while_primary_pending_records_one_timeout_and_trips_breaker() {
         use std::sync::atomic::{AtomicU32, AtomicU64};
 
-        use crate::client::{
+        use crate::socket::{
             TFO_COOLDOWN_MS, record_tfo_timeout_at, tfo_allowed_at, tfo_for_candidate,
         };
 

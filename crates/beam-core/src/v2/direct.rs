@@ -4,7 +4,7 @@
 //! channel tag 3, exchanges one `DirectOpen` / `DirectAck` frame, then carries
 //! a single raw TCP byte stream with no Beam frame headers. On Linux the server
 //! upgrades eligible connections to kTLS and relays with `splice(2)` when the
-//! shared v1/v2 or local pipe-page budget allows; when the kTLS pre-check
+//! shared pipe-page budget allows; when the kTLS pre-check
 //! fails before touching the socket, or no pipe budget is available, it falls
 //! back to a userspace TLS 1.3 relay on the same connection.
 
@@ -182,7 +182,7 @@ impl Drop for DirectKtlsReservation<'_> {
     }
 }
 
-/// Uses the shared v1/v2 splice pipe size capped at the Direct target.
+/// Uses the shared splice pipe size capped at the Direct target.
 #[cfg(target_os = "linux")]
 fn direct_ktls_shared_pipe_size(shared_pipe_size: usize) -> Option<usize> {
     let capped = shared_pipe_size.min(DIRECT_KTLS_PIPE_SIZE);
@@ -197,7 +197,7 @@ fn direct_ktls_shared_pipe_size(shared_pipe_size: usize) -> Option<usize> {
     Some(size)
 }
 
-/// Reserves the shared v1/v2 splice budget, or the local page pool standalone.
+/// Reserves the shared splice budget, or the local page pool standalone.
 #[cfg(target_os = "linux")]
 fn reserve_direct_ktls_budget<'a>(
     shared: Option<(&Arc<Semaphore>, usize)>,

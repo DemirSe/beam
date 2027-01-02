@@ -6,8 +6,5 @@
 mod types;
 pub(crate) mod validate;
 
-pub use types::{
-    Config, Flow, HostPort, LimitsConfig, LogConfig, LogLevel, RealityConfig, ServerConfig,
-    UserConfig, V2Config, V2UserConfig,
-};
+pub use types::{Config, LimitsConfig, LogConfig, LogLevel, V2Config, V2UserConfig};
 pub use validate::{ConfigError, ValidationError, format_path, is_plausible_dns_name};

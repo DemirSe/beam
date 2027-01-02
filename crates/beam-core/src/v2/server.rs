@@ -128,11 +128,11 @@ const CONTROL_SEND_TIMEOUT: Duration = STREAM_SEND_TIMEOUT;
 /// Maximum time to flush queued outbound frames and TLS close_notify on exit.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Minimum TCP stream idle timeout for well-known mobile push destinations,
-/// matching the v1 relay floor in `crate::tls::server` (4 hours).
+/// Minimum TCP stream idle timeout for well-known mobile push destinations
+/// (4 hours).
 const PUSH_PORT_MIN_IDLE_TIMEOUT: Duration = Duration::from_millis(14_400_000);
 
-/// Destination TCP keepalive tuning matching the v1 server destination dial.
+/// Destination TCP keepalive tuning.
 const TARGET_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const TARGET_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const TARGET_TCP_KEEPALIVE_COUNT: u32 = 4;
@@ -171,10 +171,10 @@ const PUSH_KEEPALIVE_COUNT: u32 = 3;
 /// Environment override for the push-port keepalive idle time, in seconds.
 ///
 /// `0` disables keepalive. Other values clamp to `60..=3600`; unset or
-/// unparsable values use the default. Keep in sync with `crate::tls::server`.
+/// unparsable values use the default.
 const PUSH_KEEPALIVE_IDLE_ENV: &str = "BEAM_PUSH_KEEPALIVE_IDLE_SECS";
 
-/// Whether `port` is a well-known mobile push destination (same set as v1).
+/// Whether `port` is a well-known mobile push destination.
 const fn is_push_port(port: u16) -> bool {
     matches!(port, 5222 | 5223 | 5228..=5230 | 8883 | 1883)
 }
@@ -237,7 +237,7 @@ fn tcp_stream_handle(socket: &TcpStream) -> KeepaliveHandle {
     }
 }
 
-/// Applies the v1 destination socket tuning to a connected target.
+/// Applies the destination socket tuning to a connected target.
 fn apply_target_destination_tuning(stream: &TcpStream) {
     if let Err(error) = stream.set_nodelay(true) {
         warn_target_option_once(&TARGET_NODELAY_WARNED, &error, "TCP_NODELAY");
@@ -262,7 +262,7 @@ fn apply_target_destination_tuning(stream: &TcpStream) {
     }
 }
 
-/// Applies the v1 push-port keepalive settings to a dialed target socket.
+/// Applies the push-port keepalive settings to a dialed target socket.
 pub(crate) fn apply_push_keepalive(socket: &TcpStream, port: u16) {
     if !is_push_port(port) {
         return;
@@ -395,7 +395,7 @@ impl V2ServerConfig {
         self
     }
 
-    /// Shares one splice permit pool and pipe-size budget with v1 Vision.
+    /// Shares one splice permit pool and pipe-size budget.
     ///
     /// Each Direct kTLS upgrade reserves two permits non-blocking for both
     /// relay directions. The configured pipe size is capped at 128 KiB and
@@ -3715,8 +3715,7 @@ async fn connect_target_socket(address: SocketAddr) -> std::io::Result<TcpStream
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(error) = beam_sys::set_tcp_maxseg(socket.as_raw_fd(), crate::tls::server::TARGET_MSS)
-    {
+    if let Err(error) = beam_sys::set_tcp_maxseg(socket.as_raw_fd(), crate::socket::TARGET_MSS) {
         warn_target_option_once(&TARGET_MAXSEG_WARNED, &error, "TCP_MAXSEG");
     }
     let stream = socket.connect(address).await?;
@@ -5327,7 +5326,7 @@ mod tests {
     }
 
     #[test]
-    fn push_ports_match_v1_and_get_four_hour_floor() {
+    fn push_ports_get_four_hour_floor() {
         let five_min = Duration::from_millis(300_000);
         let four_hours = Duration::from_millis(14_400_000);
         for port in [5222_u16, 5223, 5228, 5229, 5230, 8883, 1883] {
@@ -7823,7 +7822,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn dial_tcp_applies_v1_destination_tuning_on_loopback() {
+    async fn dial_tcp_applies_destination_tuning_on_loopback() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind listener");
@@ -7841,7 +7840,7 @@ mod tests {
         let handle = stream.as_raw_fd();
         let mss = beam_sys::get_tcp_maxseg(handle).expect("read TCP_MAXSEG");
         assert!(
-            mss == crate::tls::server::TARGET_MSS || mss == crate::tls::server::TARGET_MSS - 12,
+            mss == crate::socket::TARGET_MSS || mss == crate::socket::TARGET_MSS - 12,
             "unexpected negotiated MSS: {mss}"
         );
         assert!(stream.nodelay().expect("read TCP_NODELAY"));

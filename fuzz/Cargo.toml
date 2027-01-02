@@ -15,41 +15,6 @@ beam-tun = { path = "../crates/beam-tun" }
 libfuzzer-sys = "0.4"
 
 [[bin]]
-name = "client_hello"
-path = "fuzz_targets/client_hello.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "reality_auth"
-path = "fuzz_targets/reality_auth.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "vless"
-path = "fuzz_targets/vless.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "vision"
-path = "fuzz_targets/vision.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "xudp"
-path = "fuzz_targets/xudp.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "config"
 path = "fuzz_targets/config.rs"
 test = false
@@ -57,22 +22,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "reality_cert"
-path = "fuzz_targets/reality_cert.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "tun_packet"
 path = "fuzz_targets/tun_packet.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "client_link"
-path = "fuzz_targets/client_link.rs"
 test = false
 doc = false
 bench = false

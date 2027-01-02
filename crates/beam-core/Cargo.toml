@@ -30,23 +30,7 @@ uuid = { version = "1", features = ["serde"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [[bench]]
-name = "xudp_writer"
-harness = false
-
-[[bench]]
 name = "splice_relay"
-harness = false
-
-[[bench]]
-name = "xudp_mux_read"
-harness = false
-
-[[bench]]
-name = "vision_read"
-harness = false
-
-[[bench]]
-name = "xudp_reply_burst"
 harness = false
 
 

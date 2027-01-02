@@ -67,7 +67,6 @@ test-scripts:
 	python3 tests/bench/test_report.py
 	python3 tests/bench/test_diag.py
 	python3 tests/bench/test_meta_provenance.py
-	python3 tests/bench/test_workflow_budget.py
 	python3 tests/tun/test_protocol_report.py
 	python3 tests/preprod/test_preprod_gate.py
 	python3 tests/test_readme_gate.py
@@ -90,9 +89,7 @@ smoke: build
 	tmp="$$(mktemp)"; \
 	  trap 'rm -f -- "$$tmp"' EXIT; \
 	  sed -E \
-	    -e 's/^id = ".*"$$/id = "11111111-2222-3333-4444-555555555555"/' \
-	    -e 's/^private_key = ".*"$$/private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"/' \
-	    -e 's/^short_ids = \[.*\]$$/short_ids = ["fedcba9876543210"]/' \
+	    -e 's/^key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"$$/key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"/' \
 	    config.example.toml > "$$tmp" && \
 	  target/release/beam --check -c "$$tmp"
 	@for script in $$(git ls-files '*.sh'); do \

@@ -1,8 +1,8 @@
-//! VLESS and XUDP address encoding.
+//! Shared address encoding.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Address type values used by VLESS and XUDP.
+/// Address type values used on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AddressType {

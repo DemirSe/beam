@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
-//! Process-level 5-arm loopback benchmark over real server and client binaries.
+//! Process-level 4-arm loopback benchmark over real server and client binaries.
 //!
 //! Arms:
-//!   v1         Beam v1 (REALITY + VLESS + Vision + XUDP)
 //!   v2mux      Beam v2 mux (TCP + TLS 1.3 + Bulk channel per flow)
 //!   v2auto     Beam v2 production-style shared mux (Control lanes + Direct for heavy)
 //!   v2direct   Beam v2 Bulk-Direct (kTLS + splice on Linux, userspace client)
@@ -57,10 +56,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use beam_core::address::{Address, NetLocation};
-use beam_core::client::xudp::{XudpClient, XudpClientConfig, XudpSession};
-use beam_core::client::{BeamClientConfig, dial_tcp};
-use beam_core::reality::RealityClientConfig;
+use beam_core::address::Address;
 use beam_core::v2::auth::compute_auth_mac;
 use beam_core::v2::client::{V2ClientConfig, V2Session};
 use beam_core::v2::direct::{V2DirectTcpStream, open_direct_tcp};
@@ -83,9 +79,7 @@ use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 const SNI: &str = "whatsapp.net";
-const V1_UUID: &str = "11111111-2222-3333-4444-555555555555";
-const V1_SHORT_ID: &str = "a1b2c3d4e5f60718";
-const V1_PRIVATE_KEY: [u8; 32] = [0x55; 32];
+const SINGBOX_UUID: &str = "11111111-2222-3333-4444-555555555555";
 
 const DL32_BYTES: usize = 32 * 1024 * 1024;
 const DL128_BYTES: usize = 128 * 1024 * 1024;
@@ -125,7 +119,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
-    V1,
     V2Mux,
     V2Auto,
     V2Direct,
@@ -133,17 +126,10 @@ enum Arm {
 }
 
 impl Arm {
-    const ALL: [Self; 5] = [
-        Self::V1,
-        Self::V2Mux,
-        Self::V2Auto,
-        Self::V2Direct,
-        Self::SingBox,
-    ];
+    const ALL: [Self; 4] = [Self::V2Mux, Self::V2Auto, Self::V2Direct, Self::SingBox];
 
     fn name(self) -> &'static str {
         match self {
-            Self::V1 => "v1",
             Self::V2Mux => "v2mux",
             Self::V2Auto => "v2auto",
             Self::V2Direct => "v2direct",
@@ -153,7 +139,6 @@ impl Arm {
 
     fn parse(value: &str) -> Result<Self> {
         match value {
-            "v1" => Ok(Self::V1),
             "v2mux" => Ok(Self::V2Mux),
             "v2auto" => Ok(Self::V2Auto),
             "v2direct" => Ok(Self::V2Direct),
@@ -218,21 +203,6 @@ fn v2_test_key() -> [u8; AUTH_KEY_LEN] {
         *byte = 0x11u8.wrapping_add((index as u8).wrapping_mul(7));
     }
     key
-}
-
-fn v1_public_key() -> Result<[u8; 32]> {
-    let private = aws_lc_rs::agreement::PrivateKey::from_private_key(
-        &aws_lc_rs::agreement::X25519,
-        &V1_PRIVATE_KEY,
-    )
-    .map_err(|_| io::Error::other("x25519 private key"))?;
-    let public = private
-        .compute_public_key()
-        .map_err(|_| io::Error::other("x25519 public key"))?;
-    public
-        .as_ref()
-        .try_into()
-        .map_err(|_| io::Error::other("x25519 public key length").into())
 }
 
 fn percentiles_ms(samples: &mut [Duration], pcts: &[f64]) -> Vec<f64> {
@@ -1876,37 +1846,7 @@ struct BenchContext {
     key_pem_path: PathBuf,
     v2_pin_b64: String,
     v2_key_b64: String,
-    v1_privkey_b64: String,
-    v1_pubkey_hex: String,
-    v1_user_id_hex: String,
     ticks_per_sec: f64,
-}
-
-fn v1_server_toml(listen_port: u16, private_key_b64: &str) -> String {
-    format!(
-        "[server]\n\
-         listen = \"127.0.0.1:{listen_port}\"\n\
-         allow_private_egress = true\n\
-         \n\
-         [user]\n\
-         id = \"{V1_UUID}\"\n\
-         flow = \"xtls-rprx-vision\"\n\
-         \n\
-         [reality]\n\
-         private_key = \"{private_key_b64}\"\n\
-         short_ids = [\"{V1_SHORT_ID}\"]\n\
-         server_names = [\"{SNI}\"]\n\
-         dest = \"{SNI}:443\"\n\
-         \n\
-         [log]\n\
-         level = \"error\"\n\
-         \n\
-         [limits]\n\
-         max_connections = 1024\n\
-         max_udp_destinations = 2048\n\
-         handshake_timeout_ms = 60000\n\
-         idle_timeout_ms = 1800000\n"
-    )
 }
 
 fn v2_server_toml(listen_port: u16, cert_path: &Path, key_path: &Path, key_b64: &str) -> String {
@@ -1916,7 +1856,6 @@ fn v2_server_toml(listen_port: u16, cert_path: &Path, key_path: &Path, key_b64: 
          \n\
          [limits]\n\
          max_connections = 1024\n\
-         max_udp_destinations = 2048\n\
          handshake_timeout_ms = 60000\n\
          idle_timeout_ms = 1800000\n\
          \n\
@@ -1942,7 +1881,7 @@ fn singbox_server_json(listen_port: u16, cert_path: &Path, key_path: &Path) -> S
          \"inbounds\": [{{\n\
            \"type\": \"vless\", \"tag\": \"vless-in\",\n\
            \"listen\": \"127.0.0.1\", \"listen_port\": {listen_port},\n\
-           \"users\": [{{\"name\": \"bench\", \"uuid\": \"{V1_UUID}\", \"flow\": \"xtls-rprx-vision\"}}],\n\
+           \"users\": [{{\"name\": \"bench\", \"uuid\": \"{SINGBOX_UUID}\", \"flow\": \"xtls-rprx-vision\"}}],\n\
            \"tls\": {{\"enabled\": true, \"server_name\": \"{SNI}\",\n\
              \"min_version\": \"1.3\", \"max_version\": \"1.3\",\n\
              \"certificate_path\": \"{}\", \"key_path\": \"{}\",\n\
@@ -1965,7 +1904,7 @@ fn singbox_client_json(socks_port: u16, server_port: u16, cert_path: &Path) -> S
          \"outbounds\": [{{\n\
            \"type\": \"vless\", \"tag\": \"vless-out\",\n\
            \"server\": \"127.0.0.1\", \"server_port\": {server_port},\n\
-           \"uuid\": \"{V1_UUID}\", \"flow\": \"xtls-rprx-vision\",\n\
+           \"uuid\": \"{SINGBOX_UUID}\", \"flow\": \"xtls-rprx-vision\",\n\
            \"tls\": {{\"enabled\": true, \"server_name\": \"{SNI}\",\n\
              \"min_version\": \"1.3\", \"max_version\": \"1.3\",\n\
              \"certificate_path\": \"{}\",\n\
@@ -1983,12 +1922,9 @@ fn proxy_config_text(ctx: &BenchContext, mode: &str, listen_port: u16, server_po
          listen=127.0.0.1:{listen_port}\n\
          server=127.0.0.1:{server_port}\n\
          sni={SNI}\n\
-         v1_pubkey_hex={}\n\
-         v1_short_id={V1_SHORT_ID}\n\
-         v1_user_id_hex={}\n\
          v2_key_b64={}\n\
          v2_pin_b64={}\n",
-        ctx.v1_pubkey_hex, ctx.v1_user_id_hex, ctx.v2_key_b64, ctx.v2_pin_b64
+        ctx.v2_key_b64, ctx.v2_pin_b64
     )
 }
 
@@ -2002,13 +1938,6 @@ async fn run_arm(arm: Arm, round: usize, ctx: &BenchContext, args: &Args) -> Res
     let client_log = ctx.dir.path().join(format!("{tag}-client.log"));
 
     let mut server_child = match arm {
-        Arm::V1 => {
-            let cfg_path = ctx.dir.path().join(format!("{tag}-server.toml"));
-            write_private(&cfg_path, v1_server_toml(server_port, &ctx.v1_privkey_b64))?;
-            let mut command = Command::new(&ctx.beam_bin);
-            command.arg("-c").arg(&cfg_path);
-            ManagedChild::spawn(command, &format!("{tag}-server"), &server_log)?
-        }
         Arm::V2Mux | Arm::V2Auto | Arm::V2Direct => {
             let cfg_path = ctx.dir.path().join(format!("{tag}-server.toml"));
             write_private(
@@ -2037,9 +1966,8 @@ async fn run_arm(arm: Arm, round: usize, ctx: &BenchContext, args: &Args) -> Res
     };
 
     let mut client_child = match arm {
-        Arm::V1 | Arm::V2Mux | Arm::V2Auto | Arm::V2Direct => {
+        Arm::V2Mux | Arm::V2Auto | Arm::V2Direct => {
             let mode = match arm {
-                Arm::V1 => "v1",
                 Arm::V2Mux => "v2mux",
                 Arm::V2Auto => "v2auto",
                 Arm::V2Direct => "v2direct",
@@ -2420,7 +2348,7 @@ fn parse_args() -> Result<Option<Result<Args>>> {
             "-h" | "--help" => {
                 println!(
                     "usage: bench_v2_4arm [--rounds N] [--out PATH] [--beam-bin PATH] \
-                     [--sing-box-bin PATH] [--arms v1,v2mux,v2auto,v2direct,singbox] \
+                     [--sing-box-bin PATH] [--arms v2mux,v2auto,v2direct,singbox] \
                      [--sustained-secs N] [--eager] [--quick] [--keep-tmp]"
                 );
                 std::process::exit(0);
@@ -2479,12 +2407,6 @@ fn build_context(args: &Args) -> Result<BenchContext> {
     let v2_key = v2_test_key();
     let v2_key_b64 = URL_SAFE_NO_PAD.encode(v2_key);
 
-    let v1_privkey_b64 = URL_SAFE_NO_PAD.encode(V1_PRIVATE_KEY);
-    let v1_pubkey = v1_public_key()?;
-    let v1_pubkey_hex = hex::encode(v1_pubkey);
-    let v1_user_uuid = uuid::Uuid::parse_str(V1_UUID)?;
-    let v1_user_id_hex = hex::encode(v1_user_uuid.into_bytes());
-
     Ok(BenchContext {
         dir,
         beam_bin: args.beam_bin.clone(),
@@ -2495,9 +2417,6 @@ fn build_context(args: &Args) -> Result<BenchContext> {
         key_pem_path,
         v2_pin_b64,
         v2_key_b64,
-        v1_privkey_b64,
-        v1_pubkey_hex,
-        v1_user_id_hex,
         ticks_per_sec: clock_ticks_per_sec(),
     })
 }
@@ -2710,7 +2629,7 @@ async fn run_driver(args: Args) -> Result<()> {
         ),
         (
             "direct_ktls_success_rate",
-            "100 only on v2direct/v2auto when kTLS tx and rx deltas > 0, decrypt error delta == 0, flow_error_count == 0, and the arm completed Direct flows; 0 on those arms when kTLS is inactive or flows/errors fail; -1 for arms that never use kTLS (v1, v2mux, singbox) or when /proc/net/tls_stat is unavailable; in a host-wide noisy environment this is an upper-bound heuristic",
+            "100 only on v2direct/v2auto when kTLS tx and rx deltas > 0, decrypt error delta == 0, flow_error_count == 0, and the arm completed Direct flows; 0 on those arms when kTLS is inactive or flows/errors fail; -1 for arms that never use kTLS (v2mux, singbox) or when /proc/net/tls_stat is unavailable; in a host-wide noisy environment this is an upper-bound heuristic",
         ),
         (
             "flow_error_count",
@@ -3093,7 +3012,6 @@ impl AutoProxy {
 struct ProxyState {
     mode: Arm,
     server: SocketAddr,
-    v1: Option<Arc<BeamClientConfig>>,
     v2: Option<Arc<V2ClientConfig>>,
     auto: Option<Arc<AutoProxy>>,
 }
@@ -3118,29 +3036,7 @@ fn parse_proxy_config(path: &Path) -> Result<ProxyState> {
         .parse()?;
     let sni = values.get("sni").cloned().unwrap_or_else(|| SNI.to_owned());
 
-    let (v1, v2) = match mode {
-        Arm::V1 => {
-            let pubkey_hex = values
-                .get("v1_pubkey_hex")
-                .ok_or_else(|| io::Error::other("proxy config missing v1_pubkey_hex"))?;
-            let pubkey_bytes = hex::decode(pubkey_hex)?;
-            let pubkey: [u8; 32] = pubkey_bytes
-                .try_into()
-                .map_err(|_| io::Error::other("v1 public key length"))?;
-            let short_id = values
-                .get("v1_short_id")
-                .ok_or_else(|| io::Error::other("proxy config missing v1_short_id"))?;
-            let user_hex = values
-                .get("v1_user_id_hex")
-                .ok_or_else(|| io::Error::other("proxy config missing v1_user_id_hex"))?;
-            let user_bytes = hex::decode(user_hex)?;
-            let user_id: [u8; 16] = user_bytes
-                .try_into()
-                .map_err(|_| io::Error::other("v1 user id length"))?;
-            let reality = RealityClientConfig::new(pubkey, short_id, sni)?;
-            let config = BeamClientConfig::new(server, reality, user_id);
-            (Some(Arc::new(config)), None)
-        }
+    let v2 = match mode {
         Arm::V2Mux | Arm::V2Auto | Arm::V2Direct => {
             let key_b64 = values
                 .get("v2_key_b64")
@@ -3155,7 +3051,7 @@ fn parse_proxy_config(path: &Path) -> Result<ProxyState> {
             let pin = decode_cert_pin(pin_b64)?;
             let tls = build_client_config_pinned_sha256(pin)?;
             let config = V2ClientConfig::new(tls, sni, Zeroizing::new(key));
-            (None, Some(Arc::new(config)))
+            Some(Arc::new(config))
         }
         Arm::SingBox => {
             return Err(io::Error::other("singbox does not use the Beam proxy").into());
@@ -3165,7 +3061,6 @@ fn parse_proxy_config(path: &Path) -> Result<ProxyState> {
     Ok(ProxyState {
         mode,
         server,
-        v1,
         v2,
         auto,
     })
@@ -3579,65 +3474,6 @@ async fn serve_v2auto_udp_socks(
     }
 }
 
-async fn serve_v1_udp_socks(
-    control: TcpStream,
-    state: ProxyState,
-    relay_socket: UdpSocket,
-) -> Result<()> {
-    let config = state
-        .v1
-        .as_ref()
-        .ok_or_else(|| io::Error::other("missing v1 config"))?;
-    let xudp = XudpClient::connect(config, XudpClientConfig::default()).await?;
-    let mut current: Option<(TargetAddr, XudpSession)> = None;
-    let mut control = control;
-    let mut cbuf = [0u8; 1];
-    let mut buf = vec![0u8; 2048];
-    loop {
-        tokio::select! {
-            biased;
-            res = control.read(&mut cbuf) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            res = relay_socket.recv_from(&mut buf) => {
-                let (n, peer) = res?;
-                let (target, offset) = read_socks_udp_target(&buf[..n]).await?;
-                if offset >= n {
-                    continue;
-                }
-                let payload = &buf[offset..n];
-                let need_new = current.as_ref().is_none_or(|(existing, _)| existing != &target);
-                if need_new {
-                    let location = match &target {
-                        TargetAddr::Ipv4(ip, port) => NetLocation {
-                            address: Address::Ipv4(*ip),
-                            port: *port,
-                        },
-                        TargetAddr::Domain(domain, port) => NetLocation {
-                            address: Address::Domain(domain.clone()),
-                            port: *port,
-                        },
-                    };
-                    let session = xudp.open_session(location)?;
-                    current = Some((target.clone(), session));
-                }
-                let (_, session) = current.as_mut().expect("udp session");
-                session.send(payload).await?;
-                if let Some(reply) = session.recv().await {
-                    let mut packet = Vec::with_capacity(10 + reply.payload.len());
-                    encode_socks_udp_ipv4_header(&target, &mut packet);
-                    packet.extend_from_slice(&reply.payload);
-                    let _ = relay_socket.send_to(&packet, peer).await;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn handle_socks_connection(mut local: TcpStream, state: ProxyState) -> Result<()> {
     let mut head = [0u8; 2];
     local.read_exact(&mut head).await?;
@@ -3658,25 +3494,8 @@ async fn handle_socks_connection(mut local: TcpStream, state: ProxyState) -> Res
 
     match command {
         1 => {
-            let (address, target, port) = read_socks_request_target(&mut local, atyp).await?;
-            let location = NetLocation {
-                address: address.clone(),
-                port,
-            };
+            let (_, target, _) = read_socks_request_target(&mut local, atyp).await?;
             match state.mode {
-                Arm::V1 => {
-                    let config = state.v1.as_ref().expect("v1 config");
-                    match dial_tcp(config, location).await {
-                        Ok(stream) => {
-                            write_socks_reply(&mut local, 0, 0).await?;
-                            relay_stream(local, stream).await?;
-                        }
-                        Err(error) => {
-                            eprintln!("v1 connect failed: {error}");
-                            let _ = write_socks_reply(&mut local, 1, 0).await;
-                        }
-                    }
-                }
                 Arm::V2Direct => {
                     let config = state.v2.as_ref().expect("v2 config");
                     match open_direct_tcp(state.server, config, target).await {
@@ -3719,7 +3538,6 @@ async fn handle_socks_connection(mut local: TcpStream, state: ProxyState) -> Res
             let bind_port = relay_socket.local_addr()?.port();
             write_socks_reply(&mut local, 0, bind_port).await?;
             match state.mode {
-                Arm::V1 => serve_v1_udp_socks(local, state, relay_socket).await?,
                 Arm::V2Mux | Arm::V2Direct => {
                     serve_v2_udp_socks(local, state, relay_socket).await?
                 }
@@ -3797,7 +3615,7 @@ mod tests {
 
     #[test]
     fn ktls_rate_marks_non_direct_arms_na() {
-        for arm in [Arm::V1, Arm::V2Mux, Arm::SingBox] {
+        for arm in [Arm::V2Mux, Arm::SingBox] {
             assert_eq!(
                 direct_ktls_success_rate_pct(arm, true, 10.0, 20.0, 0.0, 0, true),
                 -1.0

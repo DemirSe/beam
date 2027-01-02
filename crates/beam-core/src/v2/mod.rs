@@ -27,7 +27,7 @@ pub const PROTOCOL_VERSION: u8 = 3;
 /// Default TLS SNI for Beam v2 connections (configurable per deployment/link).
 pub const DEFAULT_SNI: &str = "whatsapp.net";
 
-/// Default side-by-side test listener port while v1 stays on 443.
+/// Default test listener port for Beam v2.
 pub const DEFAULT_TEST_PORT: u16 = 8443;
 
 /// Initial TCP stream threshold after which a flow promotes to a bulk connection.

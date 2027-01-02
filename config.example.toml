@@ -1,60 +1,42 @@
-# Example beam configuration.
+# Example Beam v2 server configuration.
 #
-# This file contains the published fake sample identity (user.id, sample
-# reality.private_key, and sample reality.short_ids[0]). beam --check and
-# startup reject those sample values fail-closed; replace every identity value
-# with a generated one before validating or starting. Never commit real
-# credentials. Keep the real file readable only by the service user.
-
-[server]
-listen = "0.0.0.0:443"
-# Outbound egress is fail-closed by default. When false, outbound TCP target
-# and cover dials and XUDP UDP destinations block loopback, private, CGNAT,
-# link-local, metadata, multicast, broadcast, ULA, documentation, and
-# unspecified addresses. Enable only on a trusted network.
-# allow_private_egress = false
-
-[user]
-id = "00000000-0000-0000-0000-000000000000"
-flow = "xtls-rprx-vision"
-
-[reality]
-private_key = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo"
-short_ids = ["0123456789abcdef"]
-server_names = ["whatsapp.net"]
-dest = "whatsapp.net:443"
+# This file contains a published weak sample identity key. beam --check and
+# startup reject it fail-closed; replace every identity key with a generated
+# one before validating or starting. Never commit real credentials. Keep the
+# real file readable only by the service user.
 
 [log]
 level = "warn"
 
 [limits]
 max_connections = 1024
-# Bounds per-mux XUDP sessions together with `max_xudp_sessions / 2`
-# (effective per-mux cap is the smaller).
-max_udp_destinations = 2048
 max_preauth_per_ip = 128
-max_xudp_sessions = 256
-xudp_recv_buffer_bytes = 131072
 # Requested TCP listen backlog; Linux caps the active queue at net.core.somaxconn.
 listen_backlog = 1024
 shutdown_drain_ms = 2000
-# Overall authenticated handshake budget. Individual stages apply tighter caps:
-# pre-auth ClientHello read (5 s), TCP/cover dial (5 s), and XUDP DNS lookup (2 s).
+# Overall authenticated handshake budget.
 handshake_timeout_ms = 60000
 # TCP relays to mobile push ports (5222, 5223, 5228-5230, 8883, 1883) get at
 # least 4 hours here, so Doze-silent push sockets survive. The 30-minute
 # default matches the mobile client's 30-minute TCP idle timeout.
 idle_timeout_ms = 1800000
 
-# Optional Beam v2 side-by-side listener; omit for v1-only behavior.
-# Use: (umask 077; beam generate-v2 --host <host-or-ipv4>) for a [[v2.users]] entry and beam2:// link.
-# [v2]
-# listen = "0.0.0.0:8443"   # required IP:PORT, port 1..=65535, differs from server.listen
-# sni = "whatsapp.net"      # plausible DNS name
-# replay_window_secs = 60   # 1..=300
-# allow_private_egress = false  # fail-closed, independent of [server]
-# cert_path = "/etc/beam/v2-cert.der"  # optional persistent DER cert (requires key_path)
-# key_path = "/etc/beam/v2-key.der"    # optional persistent DER PKCS#8 key (mode 0600)
-# [[v2.users]]              # required with [v2]; 1..=64 entries
-# name = "phone"            # unique, 1..=64 bytes, no control chars
-# key = "<generated-key>"   # unique 32-byte key, unpadded base64url
+[v2]
+listen = "0.0.0.0:443"
+sni = "whatsapp.net"
+replay_window_secs = 60
+# Outbound egress is fail-closed by default. When false, outbound TCP target
+# and UDP egress block loopback, private, CGNAT, link-local, metadata,
+# multicast, broadcast, ULA, documentation, and unspecified addresses. Enable
+# only on a trusted network.
+allow_private_egress = false
+# Optional persistent DER certificate and PKCS#8 key paths (set both together,
+# key file mode 0600).
+# cert_path = "/etc/beam/v2-cert.der"
+# key_path = "/etc/beam/v2-key.der"
+
+[[v2.users]]
+# Use beam generate-v2 --host <host-or-ipv4> to generate an identity key and a
+# beam2:// client link. Replace the weak sample key below before use.
+name = "phone"
+key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
