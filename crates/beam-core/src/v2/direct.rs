@@ -526,7 +526,7 @@ enum ClientDirectTransport {
     #[cfg(target_os = "linux")]
     Ktls(TcpStream),
     Closed,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     PendingForTest,
 }
 
@@ -644,7 +644,7 @@ impl AsyncRead for V2DirectTcpStream {
             ClientDirectTransport::Closed => {
                 Poll::Ready(Err(io::Error::other("direct stream closed")))
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match polled {
@@ -704,7 +704,7 @@ impl AsyncWrite for V2DirectTcpStream {
             ClientDirectTransport::Closed => {
                 Poll::Ready(Err(io::Error::other("direct stream closed")))
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match polled {
@@ -736,7 +736,7 @@ impl AsyncWrite for V2DirectTcpStream {
             ClientDirectTransport::Closed => {
                 Poll::Ready(Err(io::Error::other("direct stream closed")))
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         }
     }
@@ -761,7 +761,7 @@ impl AsyncWrite for V2DirectTcpStream {
             ClientDirectTransport::Closed => {
                 return Poll::Ready(Err(io::Error::other("direct stream closed")));
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match flushed {
@@ -779,7 +779,7 @@ impl AsyncWrite for V2DirectTcpStream {
             ClientDirectTransport::Closed => {
                 return Poll::Ready(Err(io::Error::other("direct stream closed")));
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             ClientDirectTransport::PendingForTest => Poll::Pending,
         };
         match shutdown {
