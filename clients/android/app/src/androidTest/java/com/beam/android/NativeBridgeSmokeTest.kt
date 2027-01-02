@@ -6,7 +6,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.beam.android.storage.AppSettings
 import com.beam.android.storage.EncryptedProfileStore
 import com.beam.android.storage.SettingsStore
-import com.beam.android.storage.VlessProfile
+import com.beam.android.storage.BeamProfile
 import com.beam.android.vpn.BeamNativeBridge
 import com.beam.android.vpn.VpnState
 import org.json.JSONObject
@@ -36,7 +36,7 @@ class NativeBridgeSmokeTest {
     fun encryptedProfileStoreRoundTripsThroughKeystore() {
         val store = EncryptedProfileStore(context)
         val previousActiveId = store.getActiveProfileId()
-        val profile = VlessProfile(
+        val profile = BeamProfile(
             id = "smoke-$PROFILE_ID",
             name = "smoke",
             uri = VALID_LINK,

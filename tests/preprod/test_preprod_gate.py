@@ -109,8 +109,7 @@ class GateTests(unittest.TestCase):
         for rep in gate.REPS:
             (logs / f"beam-r{rep}-server.log").write_text(
                 "2026-01-01T00:00:00Z  WARN beam: process soft fd limit actual_fd_limit=1024\n"
-                "2026-01-01T00:00:00Z  WARN beam: sample identity values are unchanged\n"
-                "2026-01-01T00:01:00Z  INFO beam: replay_rejected=0 connection_limited=0 splice_permit_exhausted=0 splice_fd_error=0\n",
+                "2026-01-01T00:01:00Z  INFO beam: preauth_rejected=0 connection_limited=0 accept_errors=0 accept_errors_resource=0\n",
                 encoding="utf-8",
             )
         (bench / "masks.tsv").write_text("".join(
@@ -121,7 +120,7 @@ class GateTests(unittest.TestCase):
         stress.mkdir()
         (stress / "summary.json").write_text(json.dumps({
             "ok": True,
-            "checks": [{"name": f"check-{index}", "ok": True} for index in range(13)],
+            "checks": [{"name": f"check-{index}", "ok": True} for index in range(gate.STRESS_GATES)],
         }), encoding="utf-8")
 
     def _check(self, **overrides) -> list[str]:

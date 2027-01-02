@@ -8,18 +8,18 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.beam.android.R
 import com.beam.android.databinding.ItemProfileBinding
-import com.beam.android.storage.VlessProfile
+import com.beam.android.storage.BeamProfile
 
 /** Profile list: name and `host:port` only. The URI stays out of the UI. */
 class ProfilesAdapter(
-    private val onSelect: (VlessProfile) -> Unit,
-    private val onRename: (VlessProfile) -> Unit,
-    private val onDelete: (VlessProfile) -> Unit,
+    private val onSelect: (BeamProfile) -> Unit,
+    private val onRename: (BeamProfile) -> Unit,
+    private val onDelete: (BeamProfile) -> Unit,
 ) : ListAdapter<ProfilesAdapter.ProfileItem, ProfilesAdapter.Holder>(DIFF) {
 
-    data class ProfileItem(val profile: VlessProfile, val isActive: Boolean)
+    data class ProfileItem(val profile: BeamProfile, val isActive: Boolean)
 
-    fun submit(profiles: List<VlessProfile>, active: String?) {
+    fun submit(profiles: List<BeamProfile>, active: String?) {
         submitList(profiles.map { ProfileItem(it, it.id == active) })
     }
 

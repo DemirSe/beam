@@ -288,10 +288,7 @@ def paired_values(results, scenario, reference, candidate, extract) -> dict:
 SERVER_LOG_PATTERNS = {
     "error": re.compile(r"\bERROR\b"),
     "panic": re.compile(r"panic"),
-    "replay_rejected": re.compile(r"replay_rejected=[1-9]\d*"),
     "connection_limited": re.compile(r"connection_limited=[1-9]\d*"),
-    "splice_permit_exhausted": re.compile(r"splice_permit_exhausted=[1-9]\d*"),
-    "splice_fd_error": re.compile(r"splice_fd_error=[1-9]\d*"),
 }
 
 

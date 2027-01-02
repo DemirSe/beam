@@ -717,7 +717,6 @@ impl ClientFileConfig {
             udp: UdpBridgeConfig {
                 max_sessions: max_udp_sessions,
                 idle_timeout: Duration::from_millis(limits.idle_timeout_ms.min(60_000)),
-                ..UdpBridgeConfig::default()
             },
             dns: dns_cfg,
             network_reset: None,
@@ -1072,10 +1071,6 @@ mod tests {
         assert_eq!(cfg.engine.max_tcp_connections, 128);
         assert_eq!(cfg.engine.udp.max_sessions, 96);
         assert_eq!(
-            cfg.engine.udp.max_shards,
-            UdpBridgeConfig::default().max_shards
-        );
-        assert_eq!(
             cfg.primary_server_addr().map(|a| a.to_string()).as_deref(),
             Some("203.0.113.10:8443")
         );
@@ -1232,10 +1227,6 @@ mod tests {
         assert_eq!(
             cfg.engine.dns.as_ref().expect("dns").stale_grace,
             Duration::ZERO
-        );
-        assert_eq!(
-            cfg.engine.udp.max_shards,
-            UdpBridgeConfig::default().max_shards
         );
         let excessive = EXAMPLE.replace("stale_grace_secs = 300", "stale_grace_secs = 86401");
         assert!(ClientFileConfig::parse_and_validate(&excessive).is_err());

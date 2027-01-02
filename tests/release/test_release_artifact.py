@@ -87,6 +87,22 @@ MEMBERS = {
 STUB = """#!/bin/bash
 case "$1" in
   --version) echo "beam {version} ({commit})" ;;
+  --check)
+    shift
+    cfg=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-c" ] && [ $# -ge 2 ]; then
+        cfg="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    [ -n "$cfg" ] && [ -f "$cfg" ] || exit 1
+    ! grep -q 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "$cfg" || exit 1
+    grep -q '^\[\[v2.users\]\]$' "$cfg" || exit 1
+    grep -q '^key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"$' "$cfg" || exit 1
+    exit 0 ;;
   *) exit 0 ;;
 esac
 """

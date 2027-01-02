@@ -30,7 +30,7 @@ The Makefile defines the local commands:
   with `#[cfg(test)] mod tests;`. Existing files are not retrofitted.
 - Cite symbol names, not line numbers, in documents and comments. A line number
   drifts on the first edit; the name survives.
-- Use short conventional commits, for example `fix(xudp): reject zero-length
+- Use short conventional commits, for example `fix(frame): reject zero-length
   frames`. See [AGENTS.md](AGENTS.md#commits) for more examples.
 - Keep `unsafe` in `crates/beam-sys`. See
   [AGENTS.md](AGENTS.md#golden-rules) for the `// SAFETY:` rule.
@@ -45,7 +45,7 @@ only says what each path is.
 | Path | What it is |
 | --- | --- |
 | `crates/beam` | Server binary: CLI, config, signals, log setup |
-| `crates/beam-core` | Protocol core: TLS records, REALITY, VLESS, Vision, XUDP, relay |
+| `crates/beam-core` | Beam v2 protocol core: listener, mux, Direct, DNS, relay |
 | `crates/beam-tun` | Client TUN stack: packet handling, DNS, TCP/UDP proxying |
 | `crates/beam-client` | Headless client binary, desktop service, Windows IPC |
 | `crates/beam-sys` | Low-level primitives: `splice`, WinTun, WFP, IP Helper, socket options (unsafe rule: [AGENTS.md](AGENTS.md#golden-rules)) |
@@ -60,8 +60,8 @@ only says what each path is.
 - Run `make verify` first; it is the local gate.
 - Server entry: `crates/beam/src/main.rs`. Client entry:
   `crates/beam-client/src/main.rs`.
-- The data path starts at `crates/beam-core/src/tls/server.rs` (server) and
-  `crates/beam-tun/src/engine.rs` (client).
+- The data path starts at `crates/beam-core/src/v2/server.rs` (server) and
+  `crates/beam-core/src/v2/client.rs` / `crates/beam-tun/src/engine.rs` (client).
 
 ## Further reading
 

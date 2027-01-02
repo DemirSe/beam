@@ -17,7 +17,7 @@ enum class ProfileKind(val wire: String) {
     }
 }
 
-data class VlessProfile(
+data class BeamProfile(
     val id: String,
     val name: String,
     val uri: String,

@@ -22,7 +22,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.beam.android.R
 import com.beam.android.databinding.FragmentProfilesBinding
 import com.beam.android.storage.EncryptedProfileStore
-import com.beam.android.storage.VlessProfile
+import com.beam.android.storage.BeamProfile
 import com.beam.android.vpn.BeamVpnService
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
@@ -154,7 +154,7 @@ class ProfilesFragment : Fragment() {
         }
     }
 
-    private fun selectProfile(profile: VlessProfile) {
+    private fun selectProfile(profile: BeamProfile) {
         // Tapping the profile that is already active changes nothing.
         if (profile.id == activeProfileId) return
         val main = activity as? MainActivity
@@ -181,7 +181,7 @@ class ProfilesFragment : Fragment() {
         }
     }
 
-    private fun showRenameDialog(profile: VlessProfile) {
+    private fun showRenameDialog(profile: BeamProfile) {
         val content = layoutInflater.inflate(R.layout.dialog_add_profile, null)
         val input = content.findViewById<TextInputEditText>(R.id.dialogLinkInput)
         val layout = content.findViewById<TextInputLayout>(R.id.dialogLinkLayout)
@@ -242,7 +242,7 @@ class ProfilesFragment : Fragment() {
         dialog.show()
     }
 
-    private fun confirmDelete(profile: VlessProfile) {
+    private fun confirmDelete(profile: BeamProfile) {
         val main = activity as? MainActivity
         val appContext = requireContext().applicationContext
         val dialog = MaterialAlertDialogBuilder(requireContext())
@@ -353,7 +353,7 @@ class ProfilesFragment : Fragment() {
                 onResult(SaveOutcome.INVALID_LINK)
                 return@launch
             }
-            val profile = VlessProfile(
+            val profile = BeamProfile(
                 id = UUID.randomUUID().toString(),
                 name = link.name.take(MAX_NAME_LENGTH),
                 uri = uri,

@@ -62,9 +62,9 @@ clients are supported; other clients are not supported.
    chmod 600 config.toml identity.txt
    ```
 
-   Paste the generated `[v2]` and `[[v2.users]]` blocks into `config.toml`,
-   replacing the sample key, and keep the emitted `beam2://` link for the
-   client. The server config is v2-only:
+   Paste the generated `[[v2.users]]` block into `config.toml` under the
+   `[v2]` listener copied from `config.example.toml`, replace the sample key,
+   and keep the emitted `beam2://` link for the client. The server config is v2-only:
 
    - Required sections are `[log]`, `[limits]`, and `[v2]` with `listen`.
    - `[v2]` accepts optional `sni` (default `whatsapp.net`),

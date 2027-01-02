@@ -23,19 +23,19 @@ class EncryptedProfileStore(context: Context) {
     private val lockFile = File(dir, "profiles.lock")
 
     @Synchronized
-    fun listProfiles(): List<VlessProfile> = withFileLock(lockFile) { readAll() }
+    fun listProfiles(): List<BeamProfile> = withFileLock(lockFile) { readAll() }
 
     @Synchronized
-    fun listProfilesWithActiveId(): Pair<List<VlessProfile>, String?> = withFileLock(lockFile) {
+    fun listProfilesWithActiveId(): Pair<List<BeamProfile>, String?> = withFileLock(lockFile) {
         parseProfilesWithActiveId(readPayload())
     }
 
     @Synchronized
-    fun getProfile(id: String): VlessProfile? =
+    fun getProfile(id: String): BeamProfile? =
         withFileLock(lockFile) { readAll().find { it.id == id } }
 
     @Synchronized
-    fun saveProfile(profile: VlessProfile) = withFileLock(lockFile) {
+    fun saveProfile(profile: BeamProfile) = withFileLock(lockFile) {
         val payload = readPayload()
         val all = readAll(payload).filterNot { it.id == profile.id } + profile
         writeAll(all, activeIdOf(payload))
@@ -56,7 +56,7 @@ class EncryptedProfileStore(context: Context) {
     }
 
     @Synchronized
-    fun saveProfileAndActivateIfNone(profile: VlessProfile) = withFileLock(lockFile) {
+    fun saveProfileAndActivateIfNone(profile: BeamProfile) = withFileLock(lockFile) {
         val payload = readPayload()
         val all = readAll(payload).filterNot { it.id == profile.id } + profile
         val active = resolveActiveIdAfterSave(
@@ -146,16 +146,16 @@ class EncryptedProfileStore(context: Context) {
     }
 
     @Synchronized
-    fun getActiveProfile(): VlessProfile? = withFileLock(lockFile) {
+    fun getActiveProfile(): BeamProfile? = withFileLock(lockFile) {
         val payload = readPayload()
         val activeId = activeIdOf(payload) ?: return@withFileLock null
         readAll(payload).find { it.id == activeId }
     }
 
-    private fun readAll(payload: JSONObject? = readPayload()): List<VlessProfile> =
+    private fun readAll(payload: JSONObject? = readPayload()): List<BeamProfile> =
         parseProfiles(payload)
 
-    private fun writeAll(profiles: List<VlessProfile>, activeId: String?) {
+    private fun writeAll(profiles: List<BeamProfile>, activeId: String?) {
         val payload = serializeProfilesWithActiveId(profiles, activeId).toString()
         val tmp = File(dir, "profiles.enc.tmp")
         val encrypted = ProfileCrypto.encrypt(payload.toByteArray(Charsets.UTF_8))
@@ -215,11 +215,16 @@ class EncryptedProfileStore(context: Context) {
                 e is IllegalArgumentException ||
                 e is JSONException
 
-        fun activeIdOf(payload: JSONObject?): String? =
-            payload?.optString("active_id")?.ifBlank { null }
+        fun activeIdOf(payload: JSONObject?): String? {
+            val raw = payload?.optString("active_id")?.ifBlank { null } ?: return null
+            return raw.takeIf { id -> parseProfiles(payload).any { it.id == id } }
+        }
 
-        fun parseProfilesWithActiveId(payload: JSONObject?): Pair<List<VlessProfile>, String?> =
-            parseProfiles(payload) to activeIdOf(payload)
+        fun parseProfilesWithActiveId(payload: JSONObject?): Pair<List<BeamProfile>, String?> {
+            val profiles = parseProfiles(payload)
+            val raw = payload?.optString("active_id")?.ifBlank { null }
+            return profiles to raw?.takeIf { id -> profiles.any { it.id == id } }
+        }
 
         fun resolveActiveIdAfterSave(
             currentActiveId: String?,
@@ -246,17 +251,17 @@ class EncryptedProfileStore(context: Context) {
         }
 
         fun renameProfileInList(
-            profiles: List<VlessProfile>,
+            profiles: List<BeamProfile>,
             id: String,
             newName: String,
-        ): List<VlessProfile>? {
+        ): List<BeamProfile>? {
             val index = profiles.indexOfFirst { it.id == id }
             if (index < 0) return null
             return profiles.mapIndexed { i, p -> if (i == index) p.copy(name = newName) else p }
         }
 
         fun serializeProfilesWithActiveId(
-            profiles: List<VlessProfile>,
+            profiles: List<BeamProfile>,
             activeId: String?,
         ): JSONObject {
             val arr = JSONArray()
@@ -277,9 +282,9 @@ class EncryptedProfileStore(context: Context) {
                 .put("active_id", activeId)
         }
 
-        fun parseProfiles(payload: JSONObject?): List<VlessProfile> {
+        fun parseProfiles(payload: JSONObject?): List<BeamProfile> {
             if (payload == null) return emptyList()
-            val out = mutableListOf<VlessProfile>()
+            val out = mutableListOf<BeamProfile>()
             val arr = payload.optJSONArray("profiles") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -287,7 +292,7 @@ class EncryptedProfileStore(context: Context) {
                 val uri = o.optString("uri")
                 if (id.isBlank() || uri.isBlank()) continue
                 val kind = ProfileKind.fromStored(o.optString("kind"), uri) ?: continue
-                out += VlessProfile(
+                out += BeamProfile(
                     id = id,
                     name = o.optString("name"),
                     uri = uri,

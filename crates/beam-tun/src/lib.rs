@@ -43,7 +43,5 @@ pub use rx_batch::{
 };
 pub use stack::{AcceptedTcpStream, NetStack, TcpStackConfig, TunTcpStream};
 pub use stats::{DnsCounters, DnsSnapshot, DropCounters, DropSnapshot};
-pub use udp::{
-    DEFAULT_XUDP_SHARDS, MAX_UDP_PAYLOAD_LEN, MAX_XUDP_SHARDS, MOBILE_XUDP_SHARDS, UdpBridgeConfig,
-};
+pub use udp::{MAX_UDP_PAYLOAD_LEN, UdpBridgeConfig};
 pub use v2_transport::{V2EngineConfig, V2Transport, V2UdpConnection, V2UdpNatBridge};

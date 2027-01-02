@@ -57,7 +57,9 @@ not the listening socket.
   fingerprint as canonical 43-char unpadded base64url (duplicates/padding/wrong
   length rejected).
 - `beam --check` validates the `[v2]` runtime config without binding and
-  prints `v2-only listener <addr> not bound` and `v2 listener: ... not bound`.
+  prints `configuration is valid: ... (beam <version>; v2 listener <addr> not
+  bound)` and `v2 listener: <addr> (sni=..., users=..., replay_window_secs=...,
+  allow_private_egress=..., not bound)`.
 - `beam-tun` v2 boundary: TCP relay and UDP NAT flows lazily connect one
   `Control` mux, gate each dial or reconnect once through `DialGate`, retry one
   closed lane on open, and drop the mux on a network reset. New proxied TCP
@@ -664,39 +666,24 @@ keeps the `1.1.1.1` UDP/53 fallback.
   `BEAM_PUSH_KEEPALIVE_IDLE_SECS` sets the idle time in seconds. The value `0`
   disables the keepalive. The server clamps other values to the range 60 to
   3600 seconds. A failed socket option logs once and the relay continues.
-  Non-push sockets get no client keepalive. When an authenticated relay's
-  whole-connection idle timeout fires, both relay paths attempt one
-  best-effort clean shutdown of the client writer and target writer, bounded
-  by a shared 2 s deadline. A TLS writer sends `close_notify` before FIN; a
-  v2 Direct raw writer skips `close_notify` and ends with a raw FIN. A
-  shutdown error or timeout is logged at `debug`
-  and does not replace the idle-timeout error. Both paths count that expiry
-  once per direction in the `relay_shutdown_timeout` counter: only
-  attempted shutdowns count (a direction dropped as a sibling before its
-  final shutdown does not), a writer that itself reports `TimedOut` counts
-  the same way, and a splice idle timeout while the source is still open
-  does not. The counter is info-line only and never raises the periodic
-  pressure warning.
-- The splice fallback is counted by cause. `splice_permit_exhausted` means the
-  Direct splice task budget was reached, and it is the only splice field that
-  raises the periodic `warn`. `splice_fd_error` means a descriptor could not be
-  duplicated, which is not resource pressure, so it appears in the info counter
-  line only. Both feed the `splice_fallback` total on that line.
-  `splice_permit_exhausted` counts only the first missed promotion. A
-  direction that misses a permit retries acquisition on the async copy.
-  A post-raw direction must carry 16 KiB before it promotes to splice.
-  Short exchanges stay on the async copy and use no splice permit.
-  Post-raw fallback async copies (permit-exhausted or fd-demoted) start at
-  4 KiB and grow to 64 KiB once 16 KiB of raw bytes have been relayed in
-  that phase (framed and generic copies stay capped at 16,645 B).
-  The copy retries after every 1 MiB copied. The copy also retries after
-  a write when 500 ms passed since the last try and bytes moved since
-  that try. A freed permit then promotes the direction to splice in the
-  same flow. `fill_async` loops splice from the source until the source
-  blocks or ends. The loop stops at a full pipe or at the 1 MiB round
-  budget. `drain_async` sets `SPLICE_F_MORE` only when bytes remain after
-  the current slice. The slice that empties the pipe never sets the flag.
-  Trickle traffic therefore never waits for a follow-up slice.
+  Non-push sockets get no client keepalive. When an authenticated v2 relay's
+  whole-connection idle timeout fires, the server attempts one best-effort
+  clean shutdown of the client writer and target writer, bounded by a shared
+  2 s deadline. A TLS writer sends `close_notify` before FIN; a Direct raw
+  writer skips `close_notify` and ends with a raw FIN. A shutdown error or
+  timeout is logged at `debug` and does not replace the idle-timeout error.
+- Direct kTLS relays reserve two permits from the shared splice budget and
+  prefer a 128 KiB pipe per direction. If fewer than two permits remain or no
+  valid pipe size fits, the connection stays on the userspace TLS relay.
+  Async relay copies remain bounded by the same idle and shutdown deadlines.
+- Server counters: the 60 s metrics tick emits `runtime counters` at info
+  level when values change: `preauth_rejected`, `preauth_rejected_global`,
+  `preauth_rejected_per_ip`, `connection_limited`, `accept_errors`,
+  `accept_errors_resource`, `preauth_active`, and `authenticated_active`. A
+  changed pre-auth or connection-limit delta emits one `runtime pressure
+  counters increased` warning with those deltas plus the two active gauges;
+  `accept_errors*` stay in the info line only. Idle heap trim runs only when
+  both active gauges are zero.
 - Keep `net.ipv4.tcp_mtu_probing=0` unless a measured PMTU failure justifies a
   change. Desktop client TUN profiles use MTU 1500; lowering that MTU loses
   some HTTP/3 paths and stalls large H3 bodies in gVisor. The Android

@@ -1333,26 +1333,26 @@ md.append("| Runs (ok / partial / failed) | %d / %d / %d | %d / %d / %d |" % (
     arm_summary["A"]["runs_ok"], arm_summary["A"]["runs_partial"], arm_summary["A"]["runs_failed"],
     arm_summary["B"]["runs_ok"], arm_summary["B"]["runs_partial"], arm_summary["B"]["runs_failed"],
 ))
-md.append("| TCP single-flow Mbps | %s | %s | %s |" % (
-    s_cell("A", "tcp_single_mbps"), s_cell("B", "tcp_single_mbps"))))
-md.append("| TCP multi-flow Mbps | %s | %s | %s |" % (
-    s_cell("A", "tcp_multi_mbps"), s_cell("B", "tcp_multi_mbps"))))
-md.append("| UDP RTT p50 ms | %s | %s | %s |" % (
-    s_cell("A", "udp_p50_ms"), s_cell("B", "udp_p50_ms"))))
-md.append("| UDP RTT p95 ms | %s | %s | %s |" % (
-    s_cell("A", "udp_p95_ms"), s_cell("B", "udp_p95_ms"))))
-md.append("| UDP RTT p99 ms | %s | %s | %s |" % (
-    s_cell("A", "udp_p99_ms"), s_cell("B", "udp_p99_ms"))))
-md.append("| UDP jitter ms (mean abs delta) | %s | %s | %s |" % (
-    s_cell("A", "udp_jitter_ms"), s_cell("B", "udp_jitter_ms"))))
-md.append("| UDP loss %% | %s | %s | %s |" % (
-    s_cell("A", "udp_loss_pct"), s_cell("B", "udp_loss_pct"))))
-md.append("| Peak RSS KiB (client) | %s | %s | %s |" % (
-    s_cell("A", "peak_rss_kib", 0), s_cell("B", "peak_rss_kib", 0))))
-md.append("| CPU %% (client, lifetime avg) | %s | %s | %s |" % (
-    s_cell("A", "cpu_percent"), s_cell("B", "cpu_percent"))))
-md.append("| Reconnect seconds | %s | %s | %s |" % (
-    s_cell("A", "reconnect_seconds"), s_cell("B", "reconnect_seconds"))))
+md.append("| TCP single-flow Mbps | %s | %s |" % (
+    s_cell("A", "tcp_single_mbps"), s_cell("B", "tcp_single_mbps")))
+md.append("| TCP multi-flow Mbps | %s | %s |" % (
+    s_cell("A", "tcp_multi_mbps"), s_cell("B", "tcp_multi_mbps")))
+md.append("| UDP RTT p50 ms | %s | %s |" % (
+    s_cell("A", "udp_p50_ms"), s_cell("B", "udp_p50_ms")))
+md.append("| UDP RTT p95 ms | %s | %s |" % (
+    s_cell("A", "udp_p95_ms"), s_cell("B", "udp_p95_ms")))
+md.append("| UDP RTT p99 ms | %s | %s |" % (
+    s_cell("A", "udp_p99_ms"), s_cell("B", "udp_p99_ms")))
+md.append("| UDP jitter ms (mean abs delta) | %s | %s |" % (
+    s_cell("A", "udp_jitter_ms"), s_cell("B", "udp_jitter_ms")))
+md.append("| UDP loss %% | %s | %s |" % (
+    s_cell("A", "udp_loss_pct"), s_cell("B", "udp_loss_pct")))
+md.append("| Peak RSS KiB (client) | %s | %s |" % (
+    s_cell("A", "peak_rss_kib", 0), s_cell("B", "peak_rss_kib", 0)))
+md.append("| CPU %% (client, lifetime avg) | %s | %s |" % (
+    s_cell("A", "cpu_percent"), s_cell("B", "cpu_percent")))
+md.append("| Reconnect seconds | %s | %s |" % (
+    s_cell("A", "reconnect_seconds"), s_cell("B", "reconnect_seconds")))
 md.append("| Reconnect <= target | %d/%d | %d/%d |" % (
     arm_summary["A"]["reconnect_pass"], arm_summary["A"]["reconnect_measured"],
     arm_summary["B"]["reconnect_pass"], arm_summary["B"]["reconnect_measured"],

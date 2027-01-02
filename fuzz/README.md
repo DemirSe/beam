@@ -33,7 +33,8 @@ seed directory `fuzz/seeds/<target>/` to `cargo +nightly fuzz run`, and sets
 synthetic test keys and documentation address ranges, never real credentials or
 captured traffic. `config` holds a minimal valid v2-only configuration
 (exercising `Config::from_toml_str` semantic/derived checks plus
-`validate_fd_budget` inside the fuzz harness).
+`validate_fd_budget` inside the fuzz harness). The other four targets run
+with the corpus cache only; they have no checked-in seed directory.
 `crates/beam-core/tests/fuzz_seeds.rs` validates the checked-in bytes and
 rebuilds them:
 

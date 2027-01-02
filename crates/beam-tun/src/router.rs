@@ -213,7 +213,7 @@ impl Default for RoutePolicy {
 pub enum RouteDecision {
     /// Forward through the TCP stack to `beam`.
     ProxyTcp,
-    /// Forward through the XUDP NAT bridge to `beam`.
+    /// Forward through the Beam v2 UDP NAT bridge.
     ProxyUdp,
     /// Intercept UDP/53 in the built-in DNS resolver (tunneled DoH).
     InterceptDns,

@@ -55,13 +55,13 @@ pub struct DropCounters {
     pub dial_throttled: Counter,
     /// TCP packet dropped because the stack RX queue was full.
     pub tcp_rx_overflow: Counter,
-    /// UDP frame dropped by a full XUDP mux queue (outbound or inbound).
+    /// UDP frame dropped by a full v2 mux queue (outbound or inbound).
     pub udp_mux_q: Counter,
     /// Per-session UDP send queue full.
     pub udp_session_queue_full: Counter,
     /// Pre-connect UDP queue full or cleared.
     pub udp_pending_full: Counter,
-    /// UDP payload empty or larger than the XUDP limit.
+    /// UDP payload empty or larger than the v2 UDP payload limit.
     pub udp_payload_invalid: Counter,
     /// UDP NAT session table full after the lazy idle sweep.
     pub udp_session_table_full: Counter,

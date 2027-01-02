@@ -409,10 +409,7 @@ def _bench_rows(root: Path, problems: list[str]) -> None:
     log_patterns = {
         "error": re.compile(r"\bERROR\b"),
         "panic": re.compile(r"panic"),
-        "replay_rejected": re.compile(r"replay_rejected=[1-9]\d*"),
         "connection_limited": re.compile(r"connection_limited=[1-9]\d*"),
-        "splice_permit_exhausted": re.compile(r"splice_permit_exhausted=[1-9]\d*"),
-        "splice_fd_error": re.compile(r"splice_fd_error=[1-9]\d*"),
     }
     log_dir = root / "bench" / "logs"
     scanned = 0
@@ -455,6 +452,10 @@ def _bench_rows(root: Path, problems: list[str]) -> None:
                 problems.append(f"bench: environment.txt has no {expected}")
 
 
+# Must match the number of `check(...)` gates emitted by tests/stress/loopback.py.
+STRESS_GATES = 9
+
+
 def _stress(root: Path, problems: list[str]) -> None:
     summary = _json(root / "stress" / "summary.json", problems)
     if summary is None:
@@ -465,8 +466,10 @@ def _stress(root: Path, problems: list[str]) -> None:
         checks = []
     checks = [_dict(check) for check in checks]
     names = [check.get("name") for check in checks]
-    if summary.get("ok") is not True or len(checks) != 13 or len(set(names)) != 13:
-        problems.append(f"stress: expected 13 unique passing gates, got {len(checks)} with ok={summary.get('ok')!r}")
+    if summary.get("ok") is not True or len(checks) != STRESS_GATES or len(set(names)) != STRESS_GATES:
+        problems.append(
+            f"stress: expected {STRESS_GATES} unique passing gates, got {len(checks)} with ok={summary.get('ok')!r}"
+        )
     failed = [check.get("name") for check in checks if check.get("ok") is not True]
     if failed:
         problems.append(f"stress: failed checks: {failed}")

@@ -4023,7 +4023,7 @@ async fn mock_doh_next_payload(rx: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn mock_doh_happy_path_cache_hit_and_pool_reuse() {
-    let (interceptor, mut tun_rx, doh, reality_task) = mock_doh_interceptor(
+    let (interceptor, mut tun_rx, doh, server_task) = mock_doh_interceptor(
         vec![
             MockDohAction::Answer(Ipv4Addr::new(1, 2, 3, 4), 120),
             MockDohAction::Answer(Ipv4Addr::new(5, 6, 7, 8), 120),
@@ -4068,14 +4068,14 @@ async fn mock_doh_happy_path_cache_hit_and_pool_reuse() {
         "second query must reuse the pooled stream"
     );
 
-    reality_task.abort();
+    server_task.abort();
     doh.task.abort();
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn mock_doh_pool_evicts_stream_on_http_500() {
-    let (interceptor, mut tun_rx, doh, reality_task) = mock_doh_interceptor(
+    let (interceptor, mut tun_rx, doh, server_task) = mock_doh_interceptor(
         vec![
             MockDohAction::Answer(Ipv4Addr::new(1, 1, 1, 1), 120),
             MockDohAction::Http500,
@@ -4122,14 +4122,14 @@ async fn mock_doh_pool_evicts_stream_on_http_500() {
     assert_eq!(doh.conn_count(), 2, "replacement stream must be reused");
     assert_eq!(doh.request_count(), 4);
 
-    reality_task.abort();
+    server_task.abort();
     doh.task.abort();
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn mock_doh_half_open_pooled_stream_falls_back_to_fresh_dial() {
-    let (mut interceptor, mut tun_rx, doh, reality_task) = mock_doh_interceptor(
+    let (mut interceptor, mut tun_rx, doh, server_task) = mock_doh_interceptor(
         vec![
             MockDohAction::Answer(Ipv4Addr::new(1, 1, 1, 1), 120),
             MockDohAction::Hang,
@@ -4184,14 +4184,14 @@ async fn mock_doh_half_open_pooled_stream_falls_back_to_fresh_dial() {
     );
     assert_eq!(doh.request_count(), 3);
 
-    reality_task.abort();
+    server_task.abort();
     doh.task.abort();
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
 async fn mock_doh_serve_stale_cooldown_on_servfail() {
-    let (interceptor, mut tun_rx, doh, reality_task) =
+    let (interceptor, mut tun_rx, doh, server_task) =
         mock_doh_interceptor(vec![], MockDohAction::Servfail).await;
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_102);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
@@ -4262,6 +4262,6 @@ async fn mock_doh_serve_stale_cooldown_on_servfail() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(doh.request_count(), 1, "no retry storm during cooldown");
 
-    reality_task.abort();
+    server_task.abort();
     doh.task.abort();
 }

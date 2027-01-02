@@ -775,7 +775,6 @@ async fn v2_udp_bridge_round_trip_idle_cleanup_and_drops() {
             UdpBridgeConfig {
                 max_sessions: 1,
                 idle_timeout: Duration::from_millis(80),
-                max_shards: 1,
             },
             tun_tx,
             Arc::new(Notify::new()),
@@ -1531,7 +1530,6 @@ async fn v2_udp_backoff_datagrams_do_not_refresh_idle_timeout() {
             UdpBridgeConfig {
                 max_sessions: 4,
                 idle_timeout: Duration::from_millis(120),
-                max_shards: 1,
             },
             tun_tx,
             Arc::new(Notify::new()),

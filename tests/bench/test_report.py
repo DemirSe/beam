@@ -8,7 +8,9 @@ no keys. Every test pins one decision that the hosted lab depends on.
 import argparse
 import importlib.util
 import json
+import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -247,10 +249,8 @@ class ReportContractTests(unittest.TestCase):
         warn = (
             "2026-01-01T00:00:00Z  WARN beam: process soft fd limit is below "
             "the deployment floor actual_fd_limit=1024 deployment_floor=65536\n"
-            "2026-01-01T00:00:00Z  WARN beam: sample identity values are "
-            "unchanged; replace them before deployment fields=user.id\n"
-            "2026-01-01T00:01:00Z  INFO beam: replay_rejected=0 "
-            "connection_limited=0 splice_permit_exhausted=0 splice_fd_error=0\n"
+            "2026-01-01T00:01:00Z  INFO beam: preauth_rejected=0 "
+            "connection_limited=0 accept_errors=0 accept_errors_resource=0\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = _write(tmp, _results(2), _meta(2))
@@ -274,7 +274,7 @@ class ReportContractTests(unittest.TestCase):
             self.assertIn("## Diagnostics", markdown)
             self.assertIn("rwnd_limited", markdown)
             (root / "logs" / "beam-r1-server.log").write_text(
-                warn + "2026-01-01T00:02:00Z ERROR beam: boom replay_rejected=3 splice_fd_error=12\n",
+                warn + "2026-01-01T00:02:00Z ERROR beam: boom connection_limited=3\n",
                 encoding="utf-8",
             )
             dirty = report.build(root)
@@ -282,8 +282,7 @@ class ReportContractTests(unittest.TestCase):
         self.assertEqual(dirty["server_log_gate"]["status"], "fail")
         hits = dirty["server_log_gate"]["candidate_hits"]
         self.assertEqual(hits["error"], 1)
-        self.assertEqual(hits["replay_rejected"], 1)
-        self.assertEqual(hits["splice_fd_error"], 1)
+        self.assertEqual(hits["connection_limited"], 1)
         self.assertTrue(any("server log gate" in r for r in dirty["invalid_reasons"]))
 
     def test_paired_latency_drops_unmatched_repetitions(self):
@@ -1217,6 +1216,46 @@ class DnsMeasurementTests(unittest.TestCase):
         self.assertEqual(outcome["metrics"]["sent"], 1)
         self.assertEqual(outcome["metrics"]["received"], 1)
         self.assertIn("incomplete DNS run", outcome["reason"])
+
+
+class Bench3WaySummaryTest(unittest.TestCase):
+    """Runs the real embedded report builder from scripts/bench-3way.sh."""
+
+    def test_embedded_summary_builder_produces_two_arm_tables(self):
+        script = (ROOT / "scripts" / "bench-3way.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r'python3 - "\$out_dir".*?<<\'PY\'\n(.*?)\nPY\n', script, re.DOTALL
+        )
+        self.assertIsNotNone(match, "bench-3way.sh summary heredoc not found")
+        code = match.group(1)
+        compile(code, "bench-3way-summary", "exec")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tsv = root / "runs.tsv"
+            tsv.write_text(
+                "round\tseq\tarm\tlabel\tport\tstatus\terrors\t"
+                "tcp_single_bytes\ttcp_single_s\tudp_sent\tudp_lost\n"
+                "1\t1\tA\tsing-box\t443\tok\t\t1000000\t1.0\t40\t0\n"
+                "1\t2\tB\tBeam v2\t443\tok\t\t1000000\t1.0\t40\t0\n",
+                encoding="utf-8",
+            )
+            args = [
+                str(root), str(tsv), "1", "10", "1",
+                "https://example.test/data", "https://example.test/health",
+                "1.1.1.1:53", "40", "100", "5", "0", "1", "0", "0",
+                "notes", "", "", "", "", "", "", "0", "", "0",
+            ]
+            result = subprocess.run(
+                ["python3", "-", *args], input=code, text=True,
+                capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["arms"]["B"]["label"], "Beam v2")
+            self.assertEqual(len(summary["runs"]), 2)
+            markdown = (root / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("| TCP single-flow Mbps | 8 | 8 |", markdown)
+            self.assertIn("| Arm | Role |", markdown)
 
 
 if __name__ == "__main__":

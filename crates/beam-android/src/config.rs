@@ -555,7 +555,6 @@ mod tests {
         assert_eq!(engine.max_tcp_connections, 128);
         assert!(engine.tcp_relay_idle_timeout.is_none());
         assert_eq!(engine.udp.max_sessions, 96);
-        assert_eq!(engine.udp.max_shards, UdpBridgeConfig::mobile().max_shards);
         assert!(engine.route.reject_quic);
         assert!(engine.route.intercept_dns);
         assert!(

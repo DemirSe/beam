@@ -11,12 +11,6 @@ use crate::packet::{
     IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, IPV6_HEADER_LEN, UDP_HEADER_LEN, sum_bytes,
 };
 
-/// Default number of lazy mux shards on desktop (profile parity).
-pub const DEFAULT_XUDP_SHARDS: usize = 4;
-/// Shard count for the mobile profile (`UdpBridgeConfig::mobile`).
-pub const MOBILE_XUDP_SHARDS: usize = 4;
-/// Hard upper bound for the configured shard cap.
-pub const MAX_XUDP_SHARDS: usize = 8;
 /// Largest UDP payload forwarded by the v2 bridge and reassembly table.
 pub const MAX_UDP_PAYLOAD_LEN: usize = 8192;
 
@@ -37,9 +31,6 @@ pub struct UdpBridgeConfig {
     pub max_sessions: usize,
     /// Idle expiry for a NAT session with no outbound or inbound traffic.
     pub idle_timeout: Duration,
-    /// Maximum number of lazy mux shards (kept for profile parity with the
-    /// Android client config).
-    pub max_shards: usize,
 }
 
 impl Default for UdpBridgeConfig {
@@ -47,7 +38,6 @@ impl Default for UdpBridgeConfig {
         Self {
             max_sessions: DEFAULT_MAX_UDP_SESSIONS,
             idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
-            max_shards: DEFAULT_XUDP_SHARDS,
         }
     }
 }
@@ -59,7 +49,6 @@ impl UdpBridgeConfig {
         Self {
             max_sessions: 128,
             idle_timeout: Duration::from_secs(60),
-            max_shards: MOBILE_XUDP_SHARDS,
         }
     }
 }
@@ -226,9 +215,6 @@ mod tests {
         let cfg = UdpBridgeConfig::mobile();
         assert_eq!(cfg.max_sessions, 128);
         assert_eq!(cfg.idle_timeout, Duration::from_secs(60));
-        assert_eq!(cfg.max_shards, MOBILE_XUDP_SHARDS);
-        assert_eq!(MOBILE_XUDP_SHARDS, 4, "mobile shards stay pinned at 4");
-        assert_eq!(UdpBridgeConfig::default().max_shards, DEFAULT_XUDP_SHARDS);
     }
 
     #[test]
