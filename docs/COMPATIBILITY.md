@@ -31,10 +31,14 @@ not the listening socket.
 ## Beam v2 listener
 
 - The server configuration is v2-only. `[log]`, `[limits]`, and a required
-  `[v2]` section are the complete server configuration; v1 sections
-  (`[server]`, `[user]`, `[reality]`) are rejected. `[limits]` keeps
-  `max_connections`, `max_preauth_per_ip`, `listen_backlog`,
+  `[v2]` section are the complete server configuration. Active `[limits]`
+  fields are `max_connections`, `max_preauth_per_ip`, `listen_backlog`,
   `shutdown_drain_ms`, `handshake_timeout_ms`, and `idle_timeout_ms`.
+  The removed v1 fields `max_udp_destinations`, `max_xudp_sessions`, and
+  `xudp_recv_buffer_bytes` are accepted and ignored for backward compatibility.
+  They have no effect and log one `WARN` with the field names at startup and
+  in `--check`. Other unknown fields and the v1 sections (`[server]`, `[user]`,
+  `[reality]`) remain rejected.
 - `listen` is required `IP:PORT` (1..=65535).
 - Defaults: `sni = "whatsapp.net"` (plausible DNS name),
   `replay_window_secs = 60` (accepted `1..=300`),
@@ -285,31 +289,22 @@ not the listening socket.
   consecutive TFO connect/handshake timeouts, or two non-TFO fallback wins
   while the TFO primary attempt is still pending, disable TFO for 10 minutes;
   a winning TFO dial clears the consecutive count. After connect, sockets set
-  `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and a lane-based
-  `TCP_NOTSENT_LOWAT` inside `16..=32 KiB` for `Control` and `32..=64 KiB` for
-  `Bulk`/`Direct`, starting at the lane maximum. The server keeps 32 KiB on
-  `Control` and 64 KiB on `Bulk`/`Direct`. Linux/Android/Windows set
-  `TCP_USER_TIMEOUT` equal to `V2ClientConfig::upstream_tcp_user_timeout`
-  (30 s desktop default). On Linux/Android, `Control` has independent effective
-  upper caps of 1.5 MiB receive and 128 KiB send; `Bulk` and `Direct` share one
-  effective 12 MiB receive and 1.5 MiB send pool split across the active heavy
-  sockets and rebalanced when a socket opens or closes, with a 1 MiB receive
-  floor for low-RTT heavy sockets (measured RTT at most 5 ms). Each registered
-  socket keeps separate receive and send targets of 1.25 times its live BDP.
-  The receive target uses observed RX bytes over a progress window anchored at
-  the first byte; the send target and `TCP_NOTSENT_LOWAT` use observed TX
-  bytes, `TCP_INFO` `bytes_acked` delta, and kernel `delivery_rate`, with
-  `min_rtt` (falling back to `rtt`). A direction with no progress keeps its
-  previous target, so download and upload rates do not size each other.
-  Missing or zero-throughput samples keep the lane cap. Each option applies
-  only when its clamped value changes by more than 17% from the last applied
-  value; the first application always applies. Sampling runs synchronously
-  only on existing data-path progress every 256 KiB in the mux reader/writer
-  tasks and `Direct` read/write polls; an idle gap before the window does not
-  dilute the rate. There are no timers, loops, or background tasks, and no
-  data progress causes no sample or wakeup, including in ScreenOff mode.
-  Socket-budget state is O(1) per socket, the active heavy-socket count is
-  cached in O(1), and entries are removed when the guard drops. Each client
+  `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK` and fixed
+  `TCP_NOTSENT_LOWAT` values of 32 KiB for `Control` and 256 KiB for
+  `Bulk`/`Direct`. The server keeps 32 KiB on `Control` and 64 KiB on
+  `Bulk`/`Direct`. Linux/Android/Windows set `TCP_USER_TIMEOUT` equal to
+  `V2ClientConfig::upstream_tcp_user_timeout` (30 s desktop default). On
+  Linux/Android, `Control` has independent effective upper caps of 1536 KiB
+  receive and 128 KiB send. `Bulk` and `Direct` share one effective 12 MiB
+  receive budget and one effective 1.5 MiB send budget across the active heavy
+  sockets. The client rebalances both budgets when a socket opens or closes.
+  Each socket's share has a minimum of 8 KiB. Low-RTT heavy sockets
+  (`rtt`/`min_rtt` at most 5 ms at registration) get a 1 MiB receive floor.
+  `TCP_INFO` is read once at registration only to detect low RTT. Data progress
+  does not change socket options. There are no timers, loops, or background
+  tasks; idle gaps do nothing. Socket-budget state is O(1) per socket, the
+  active heavy-socket count is cached in O(1), and entries are removed when
+  the guard drops. Each client
   lane has four bounded outbound queues (control, priority UDP, bulk UDP, and
   `StreamData`) of 16 frames each (256 KiB at the frame cap), so one lane
   bounds 64 frames / 1 MiB. Priority UDP stays ahead of bulk UDP and bulk
@@ -481,9 +476,9 @@ not the listening socket.
   or lifetime cap on client or server. It relies on rustls automatic TLS 1.3
   `KeyUpdate` before the AES-128-GCM confidentiality limit of `1 << 24`
   records (`rustls::crypto::aws_lc_rs` exposes the limit as `1 << 24`); normal
-  idle/shutdown timeouts, half-close/FIN semantics, flow control, and socket
-  budget progress remain. Linux kTLS Direct has no 32 GiB byte cap and no 24 h
-  lifetime timeout. Client kTLS TX writes enforce an exact
+  idle/shutdown timeouts, half-close/FIN semantics, flow control, and
+  socket-budget limits remain. Linux kTLS Direct has no 32 GiB byte cap and no
+  24 h lifetime timeout. Client kTLS TX writes enforce an exact
   `DIRECT_KTLS_MAX_RECORDS = 12,000,000` write-unit cap (~183.1 GiB / ~196.6
   GB of 16 KiB write-unit accounting); `ceil(bytes / 16 KiB)` charges each
   write. Server kTLS splice directions use the same limit as a soft cap,
@@ -681,25 +676,18 @@ keeps the `1.1.1.1` UDP/53 fallback.
   `TCP_MAXSEG=1400` applies on Android production and Linux test builds. After
   connect the client sets `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK`
   and `TCP_USER_TIMEOUT` from `V2ClientConfig` (30 s desktop default, 60 s on
-  Android). On Linux/Android the client sets `TCP_NOTSENT_LOWAT` inside
-  `16..=32 KiB` for `Control` and `32..=64 KiB` for `Bulk`/`Direct`; the
-  Windows client leaves it unset. Linux/Android `Control` has independent
-  effective 1.5 MiB receive and 128 KiB send upper caps; `Bulk` and `Direct`
-  share the 12 MiB receive / 1.5 MiB send `SocketBudget`, with a 1 MiB receive
-  floor for low-RTT heavy sockets. Receive and send caps are adaptive
-  separately: receive uses observed RX bytes over a progress window anchored at
-  the first byte, and send/lowat use observed TX bytes plus `TCP_INFO`
-  `bytes_acked` delta and `delivery_rate`, with `min_rtt` (falling back to
-  `rtt`). Each target is 1.25 times the live BDP, clamped to its hard minimum
-  and lane cap; a direction without progress keeps its previous target and
-  missing/zero-throughput samples keep the lane cap. Receive, send, and lowat
-  options change only when the clamped value moves by more than 17% from the
-  last applied value; the first application always applies. Samples run
-  synchronously only after 256 KiB of data-path progress in the mux
-  reader/writer tasks and `Direct` read/write polls, so idle gaps do not dilute
-  the rate and there are no timers or background tasks; no data progress does
-  no work or wakeups (including ScreenOff). Per-socket state and the heavy
-  socket count are O(1); entries are removed on guard drop. The client does not force
+  Android). On Linux/Android the client sets fixed `TCP_NOTSENT_LOWAT` values
+  of 32 KiB for `Control` and 256 KiB for `Bulk`/`Direct`; the Windows client
+  leaves it unset. Linux/Android `Control` has effective upper caps of 1536 KiB
+  receive and 128 KiB send. `Bulk` and `Direct` share one effective 12 MiB
+  receive budget and one effective 1.5 MiB send budget across the active heavy
+  sockets. The client rebalances both budgets when a socket opens or closes.
+  Each socket's share has a minimum of 8 KiB. Low-RTT heavy sockets
+  (`rtt`/`min_rtt` at most 5 ms at registration) get a 1 MiB receive floor.
+  `TCP_INFO` is read once at registration only to detect low RTT. Data progress
+  does not change socket options. There are no timers, loops, or background
+  tasks; idle gaps do nothing. Per-socket state and the heavy socket count are
+  O(1); entries are removed on guard drop. The client does not force
   `TCP_CONGESTION`, keepalive, or `SO_MAX_PACING_RATE`. `TCP_INFO` uses the
   verified 232-byte Linux 6.1 / Android common 6.1 layout; compile-time
   size/offset assertions guard the struct and the kernel's `returned_len` is
