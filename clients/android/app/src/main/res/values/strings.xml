@@ -47,19 +47,19 @@
     <string name="telemetry_degraded_streak">Connection degraded — %1$d consecutive dial failures; beam is retrying with fresh flows.</string>
 
     <!-- Profiles -->
-    <string name="profiles_empty">No profiles yet.\nPaste a vless:// or beam2:// link, or scan a QR code.</string>
+    <string name="profiles_empty">No profiles yet.\nPaste a beam2:// link, or scan a QR code.</string>
     <string name="profiles_add">Add profile</string>
     <string name="profiles_scan">Scan QR code</string>
     <string name="profiles_delete">Delete profile</string>
     <string name="profiles_delete_content_description">Delete %1$s</string>
     <string name="profiles_delete_title">Delete profile?</string>
     <string name="profiles_delete_message">%1$s is removed from this device.</string>
-    <string name="profiles_add_title">Paste vless:// or beam2:// link</string>
-    <string name="profiles_add_hint">vless:// or beam2://…</string>
-    <string name="profiles_add_invalid">This is not a valid vless:// or beam2:// link.</string>
+    <string name="profiles_add_title">Paste beam2:// link</string>
+    <string name="profiles_add_hint">beam2://…</string>
+    <string name="profiles_add_invalid">This is not a valid beam2:// link.</string>
     <string name="profiles_saved">Profile saved.</string>
     <string name="profiles_save_failed">Could not save the profile.</string>
-    <string name="profiles_paste_empty">No vless:// or beam2:// link found in clipboard.</string>
+    <string name="profiles_paste_empty">No beam2:// link found in clipboard.</string>
     <string name="profiles_rename_title">Rename profile</string>
     <string name="profiles_rename_hint">Profile name</string>
     <string name="profiles_rename_invalid">Enter a profile name.</string>
@@ -69,10 +69,10 @@
 
     <!-- QR scanner -->
     <string name="qr_title">Scan QR code</string>
-    <string name="qr_hint">Point the camera at the vless:// or beam2:// QR code.</string>
+    <string name="qr_hint">Point the camera at the beam2:// QR code.</string>
     <string name="qr_close">Close scanner</string>
     <string name="qr_permission_required">Camera permission is required to scan a QR code.</string>
-    <string name="qr_invalid">This QR code does not contain a vless:// or beam2:// link.</string>
+    <string name="qr_invalid">This QR code does not contain a beam2:// link.</string>
     <string name="qr_error">The camera could not start. Close other camera apps and retry.</string>
 
     <!-- Settings -->

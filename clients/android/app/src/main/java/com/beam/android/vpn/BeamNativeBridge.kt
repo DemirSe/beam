@@ -52,5 +52,4 @@ object BeamNativeBridge {
 
     @JvmStatic external fun nativePollTelemetry(handle: Long): String?
 
-    @JvmStatic external fun nativeParseVlessLink(uri: String): String?
 }

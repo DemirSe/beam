@@ -7,16 +7,16 @@
     scripts/release-windows-tray.sh is extracted to a clean directory, installed
     with install.ps1 headlessly, driven over the \\.\pipe\beam-client-ipc pipe
     (single-line framing per crates/beam-client/src/win_ipc.rs: STATUS,
-    CONNECT, DISCONNECT, IMPORT_LINK <vless://...>), then uninstalled.
+    CONNECT, DISCONNECT, IMPORT_LINK <beam2://...>), then uninstalled.
 
-    Secret hygiene: the BEAM_LIVE_VLESS_LINK value, UUID, public key, short id,
+    Secret hygiene: the BEAM_LIVE_VLESS_LINK value, key, certificate pin,
     raw client.toml, and VPS host/IP are NEVER printed. Only boolean/numeric
     verdicts are reported. Always wrapped so runner connectivity is restored:
     the caller runs the whole flow in try { } finally { } and the workflow
     disconnects + uninstalls even on failure.
 
 .EXAMPLE
-    $env:BEAM_LIVE_VLESS_LINK = 'vless://...'
+    $env:BEAM_LIVE_VLESS_LINK = 'beam2://...'
     pwsh -File scripts/windows-live-e2e.ps1 -PackageDir C:\extracted-zip
 #>
 
@@ -112,17 +112,17 @@ try {
     if ([string]::IsNullOrWhiteSpace($link)) {
         throw 'BEAM_LIVE_VLESS_LINK is empty or unset.'
     }
-    if ($link -notmatch '^vless://') {
-        throw 'BEAM_LIVE_VLESS_LINK does not start with vless://.'
+    if ($link -notmatch '^beam2://') {
+        throw 'BEAM_LIVE_VLESS_LINK does not start with beam2://.'
     }
     Add-Verdict 'secret_present=true'
 
     # Mask the VPS host/IP and every parsed secret field before any check runs.
-    $hostMatch = [regex]::Match($link, '^vless://(?<user>[^@]+)@(?<host>\[[^\]]+\]|[^:/?#]+)')
+    $hostMatch = [regex]::Match($link, '^beam2://(?<key>[^@]+)@(?<host>\[[^\]]+\]|[^:/?#]+)')
     $vpsHost = if ($hostMatch.Success) { $hostMatch.Groups['host'].Value.Trim('[', ']') } else { '' }
-    $vpsUser = if ($hostMatch.Success) { $hostMatch.Groups['user'].Value } else { '' }
-    if ($vpsUser -ne '') { Write-Host ("::add-mask::" + $vpsUser) }
-    foreach ($pattern in @('(?<=pbk=)[^&#]+', '(?<=sid=)[^&#]+')) {
+    $vpsKey = if ($hostMatch.Success) { $hostMatch.Groups['key'].Value } else { '' }
+    if ($vpsKey -ne '') { Write-Host ("::add-mask::" + $vpsKey) }
+    foreach ($pattern in @('(?<=pin=)[^&#]+')) {
         $m = [regex]::Match($link, $pattern)
         if ($m.Success) { Write-Host ("::add-mask::" + $m.Value) }
     }

@@ -234,7 +234,7 @@ pub fn format_status_file(status: &IpcStatus) -> String {
 ///    [`ActivePhysicalInterface`] current so upstream sockets stay bound to the
 ///    physical adapter.
 /// 3. Bumps `network_reset_tx` so `beam-tun` sends immediate TCP RSTs, resets
-///    the XUDP mux, and refreshes the local DNS cache and upstream.
+///    the v2 mux, and refreshes the local DNS cache and upstream.
 /// 4. Tracks liveness from live tunnel dials, falling back to a protected
 ///    reachability probe only when idle or recovering from an outage, and
 ///    publishes the status that `STATUS` and `beam-tray` read.
@@ -458,7 +458,7 @@ pub fn spawn_windows_network_monitor(
                     None => RECENT_ACTIVITY_WINDOW,
                 };
                 // Authenticated dials are the only trustworthy liveness signal:
-                // a bare TCP connect can succeed while REALITY/VLESS dials fail,
+                // a bare TCP connect can succeed while v2 dials fail,
                 // so a failure streak overrides a successful probe.
                 let degraded_window = recent_window.min(DEGRADED_WINDOW);
                 let failure_streak = if degraded_window.is_zero() {

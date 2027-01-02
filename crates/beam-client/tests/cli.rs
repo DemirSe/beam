@@ -36,32 +36,6 @@ fn version_flags_succeed_and_print_package_version() {
 }
 
 #[test]
-fn check_warns_on_published_example_placeholders() {
-    let output = bin()
-        .args(["--check", "-c"])
-        .arg(example_config())
-        .output()
-        .expect("spawn beam-client");
-    assert!(output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("published example value(s)"),
-        "expected placeholder warning in stderr: {stderr}"
-    );
-    for field in [
-        "server.address",
-        "server.public_key",
-        "server.short_id",
-        "server.user_id",
-    ] {
-        assert!(
-            stderr.contains(field),
-            "missing {field} in stderr: {stderr}"
-        );
-    }
-}
-
-#[test]
 fn help_flags_succeed_and_print_usage() {
     for flag in ["-h", "--help"] {
         let output = bin().arg(flag).output().expect("spawn beam-client");
@@ -132,7 +106,7 @@ fn check_example_config_succeeds_without_leaking_identity_secrets() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("OK: config valid (tun=beamtun0, mtu=1500"),
+        stdout.contains("OK: config valid (tun=beamtun0, mtu=1500, server=203.0.113.10:8443"),
         "unexpected stdout: {stdout}"
     );
     assert!(
@@ -141,9 +115,9 @@ fn check_example_config_succeeds_without_leaking_identity_secrets() {
     );
 
     for secret in [
-        "00000000-0000-0000-0000-000000000000",
-        "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
-        "0123456789abcdef",
+        "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8",
+        "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+        "beam2://",
     ] {
         assert!(!stdout.contains(secret), "secret leaked in stdout");
         assert!(!stderr.contains(secret), "secret leaked in stderr");
@@ -256,6 +230,39 @@ fn check_v2_config_succeeds_without_leaking_link_secrets() {
             "secret leaked in stderr: {stderr}"
         );
     }
+}
+
+#[test]
+fn check_rejects_legacy_server_section_and_missing_v2_link() {
+    let legacy = "[server]\naddress = \"203.0.113.10:443\"\n\
+                  sni = \"whatsapp.net\"\npublic_key = \"x\"\nshort_id = \"00\"\n\
+                  user_id = \"11111111-2222-3333-4444-555555555555\"\n";
+    let file = TempFile::write("legacy-server", legacy);
+    let output = bin()
+        .args(["--check", "--config"])
+        .arg(file.path())
+        .output()
+        .expect("spawn beam-client");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[server]") && stderr.contains("v2_link"),
+        "expected clear legacy rejection, got: {stderr}"
+    );
+
+    let missing = "[tun]\nname = \"beamtun0\"\nmtu = 1500\n";
+    let file = TempFile::write("missing-v2-link", missing);
+    let output = bin()
+        .args(["--check", "--config"])
+        .arg(file.path())
+        .output()
+        .expect("spawn beam-client");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("v2_link"),
+        "expected missing v2_link rejection, got: {stderr}"
+    );
 }
 
 #[test]

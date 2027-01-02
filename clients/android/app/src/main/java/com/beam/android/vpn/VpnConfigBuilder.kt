@@ -1,17 +1,15 @@
 package com.beam.android.vpn
 
 import com.beam.android.storage.AppSettings
-import com.beam.android.storage.ProfileKind
 import com.beam.android.storage.SettingsValidator
 import org.json.JSONObject
 
 /**
  * Builds the JSON config consumed by the Rust AndroidEngineConfig.
- * Schema: vless_uri (or v2_uri for beam2://), mtu, tun_ipv4, tun_dns_ipv4,
- * doh_url, reject_quic, server_ip, log_level, dns_stale_grace_secs
- * (serve-stale grace in seconds; 0 disables it). v2 profiles use the same
- * built-in DNS interceptor as v1 when a DoH URL is set; a blank DoH URL
- * disables it and advertises a public IPv4 resolver instead.
+ * Schema: v2_uri, mtu, tun_ipv4, tun_dns_ipv4, doh_url, reject_quic,
+ * server_ip, log_level, dns_stale_grace_secs (serve-stale grace in seconds; 0
+ * disables it). A DoH URL enables the built-in DNS interceptor; a blank DoH
+ * URL disables it and advertises a public IPv4 resolver instead.
  * IPv6 handling and bypass routes are not sent: the engine always rejects
  * IPv6 fast, and bypass CIDRs are applied as `VpnService` route exclusions
  * by `TunBuilder` instead.
@@ -116,7 +114,7 @@ object VpnConfigBuilder {
         .take(SettingsValidator.MAX_BYPASS_CIDRS)
 
     fun buildConfigJson(
-        vlessUri: String,
+        uri: String,
         dohUrl: String,
         rejectQuic: Boolean,
         serverIp: String? = null,
@@ -127,17 +125,12 @@ object VpnConfigBuilder {
         require(dnsStaleGraceSecs in 0..MAX_DNS_STALE_GRACE_SECS) {
             "dnsStaleGraceSecs must be in 0..$MAX_DNS_STALE_GRACE_SECS"
         }
-        val isBeam2 = ProfileKind.fromUri(vlessUri) == ProfileKind.BEAM2
         val json = JSONObject()
-        if (isBeam2) {
-            json.put("v2_uri", vlessUri)
-        } else {
-            json.put("vless_uri", vlessUri)
-        }
-        json.put("mtu", MTU)
+        json.put("v2_uri", uri)
+            .put("mtu", MTU)
             .put("tun_ipv4", TUN_IPV4)
-            .put("tun_dns_ipv4", tunDnsIpv4(vlessUri, dohUrl))
-            .put("doh_url", if (isBeam2 && dohUrl.isBlank()) "" else dohUrl)
+            .put("tun_dns_ipv4", tunDnsIpv4(uri, dohUrl))
+            .put("doh_url", dohUrl)
             .put("reject_quic", rejectQuic)
             .put("dns_stale_grace_secs", dnsStaleGraceSecs)
             .put("log_level", logLevel)

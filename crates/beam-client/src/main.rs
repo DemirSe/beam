@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! `beam-client`: lightweight, single-purpose VLESS + REALITY + Vision + XUDP
-//! TUN client for `beam`.
+//! `beam-client`: lightweight, single-purpose Beam v2 TUN client for `beam`.
 //!
 //! Linux opens the TUN device directly. Windows runs the same engine from the
 //! `BeamClient` service (`--service`) or a foreground console, and imports a
-//! `vless://` link from stdin so the link never appears in a process listing.
+//! `beam2://` link from stdin so the link never appears in a process listing.
 
 mod config;
 #[allow(dead_code)]
@@ -19,7 +18,7 @@ mod health_shared;
 mod ipc_protocol;
 #[cfg(target_os = "linux")]
 mod linux_tun;
-// Cross-platform on purpose: the `vless://` import, named-pipe message parsing,
+// Cross-platform on purpose: the `beam2://` import, named-pipe message parsing,
 // and health/route decision logic are pure Rust, so their unit tests run on
 // Linux CI too.
 #[allow(dead_code)]
@@ -43,10 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use beam_tun::{
-    ProxyTcpStack, TunTransport, TunnelActivity, V2EngineConfig,
-    run_tun_engine_with_activity_and_transport,
-};
+use beam_tun::{ProxyTcpStack, TunnelActivity, run_tun_engine_with_activity};
 #[cfg(target_os = "linux")]
 use tokio::sync::watch;
 #[cfg(target_os = "linux")]
@@ -63,7 +59,7 @@ use crate::linux_tun::{AsyncLinuxTun, LinuxRouteGuard, cleanup_persisted_routes}
 #[cfg(target_os = "linux")]
 const DEFAULT_CONFIG_PATH: &str = "/etc/beam/client.toml";
 
-/// Longest config or imported `vless://`/`beam2://` link `--import-link` accepts from disk/stdin.
+/// Longest config or imported `beam2://` link `--import-link` accepts from disk/stdin.
 #[cfg(windows)]
 const MAX_IMPORT_BYTES: u64 = 256 * 1024;
 
@@ -235,7 +231,7 @@ fn print_help() {
          Options:\n  \
            -c, --config PATH  Path to client TOML config (default: {})\n  \
            --service          Run as the BeamClient Windows service (logs to beam-client.log)\n  \
-           --import-link      Read one vless:// or beam2:// link from stdin and update the config\n  \
+           --import-link      Read one beam2:// link from stdin and update the config\n  \
            --check            Validate config and exit without opening the tunnel\n  \
            --cleanup-routes   Remove any orphaned exclusion routes recorded in {}\n  \
            --probe-v2         Read one beam2:// link from stdin and print probe JSON\n  \
@@ -288,9 +284,9 @@ fn main() -> ExitCode {
         };
     }
 
-    // Bounded: a hostname `server.address` resolves through the OS
-    // resolver with no deadline of its own, so `--check` and startup
-    // abandon the wait at `HOSTNAME_RESOLUTION_DEADLINE`.
+    // Bounded: a hostname `v2_link` resolves through the OS resolver with
+    // no deadline of its own, so `--check` and startup abandon the wait at
+    // `HOSTNAME_RESOLUTION_DEADLINE`.
     let validated = match ClientFileConfig::load_bounded(&cli.config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -300,12 +296,12 @@ fn main() -> ExitCode {
     };
 
     if cli.check_only {
+        let server = validated
+            .primary_server_addr()
+            .map_or_else(|| "none".to_owned(), |addr| addr.to_string());
         println!(
             "OK: config valid (tun={}, mtu={}, server={}, reject_quic={})",
-            validated.tun_name,
-            validated.mtu,
-            validated.engine.client.server_addr,
-            validated.engine.route.reject_quic
+            validated.tun_name, validated.mtu, server, validated.engine.route.reject_quic
         );
         println!("{}", describe_dns(&validated.engine.dns));
         // A global systemd-resolved drop-in that sets `DNS=` and `Domains=~.`
@@ -452,11 +448,11 @@ fn rotate_log(path: &Path) {
     let _ = std::fs::rename(path, &rotated);
 }
 
-/// Imports one `vless://` or `beam2://` link from stdin into the config.
+/// Imports one `beam2://` link from stdin into the config.
 ///
 /// The link arrives on stdin, never argv, so it cannot leak through a process
-/// listing. Nothing prints the link, the UUID, or the key: success prints only
-/// the public `host:port` the link points at.
+/// listing. Nothing prints the link or its key: success prints only the public
+/// `host:port` the link points at.
 #[cfg(windows)]
 fn import_link_from_stdin(config_path: &Path) -> ExitCode {
     let link = match read_bounded(&mut std::io::stdin().lock()) {
@@ -470,7 +466,7 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
     // ending must not reach the link parser.
     let link = link.trim();
     if link.is_empty() {
-        eprintln!("import error: no vless:// or beam2:// link on stdin");
+        eprintln!("import error: no beam2:// link on stdin");
         return ExitCode::from(1);
     }
     // A fresh install may have no config yet; the importer starts from empty.
@@ -488,7 +484,7 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let updated = match win_ipc::import_vless_link_to_toml(link, &existing) {
+    let updated = match win_ipc::import_beam2_link_to_toml(link, &existing) {
         Ok(text) => text,
         Err(err) => {
             eprintln!("import error: {err}");
@@ -496,7 +492,13 @@ fn import_link_from_stdin(config_path: &Path) -> ExitCode {
         }
     };
     let server = match ClientFileConfig::parse_and_validate_bounded(&updated) {
-        Ok(cfg) => cfg.engine.client.server_addr,
+        Ok(cfg) => match cfg.primary_server_addr() {
+            Some(server) => server,
+            None => {
+                eprintln!("import error: imported config has no server candidate");
+                return ExitCode::from(1);
+            }
+        },
         Err(err) => {
             eprintln!("import error: imported config does not validate: {err}");
             return ExitCode::from(1);
@@ -527,12 +529,8 @@ fn read_bounded(reader: &mut impl std::io::Read) -> std::io::Result<String> {
 /// Runs the Linux TUN engine in the foreground.
 #[cfg(target_os = "linux")]
 async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let transport = match cfg.v2.take() {
-        Some(v2) => TunTransport::v2(V2EngineConfig::new(v2.client, v2.server_candidates)),
-        None => TunTransport::V1,
-    };
-    let server_ips = transport.server_candidate_ips(&cfg.engine.client);
-    let server_candidates = transport.server_candidates(&cfg.engine.client);
+    let server_ips = cfg.engine.server_candidate_ips();
+    let server_candidates = cfg.engine.server_candidates();
     cfg.engine.route.exclude_ips = server_ips.clone().into();
 
     let tun = AsyncLinuxTun::open(&cfg.tun_name, cfg.mtu)?;
@@ -586,15 +584,8 @@ async fn run_client(mut cfg: ValidatedConfig) -> Result<(), Box<dyn std::error::
     });
 
     let stack = ProxyTcpStack::new(cfg.tcp_stack);
-    let res = run_tun_engine_with_activity_and_transport(
-        tun,
-        stack,
-        cfg.engine,
-        transport,
-        shutdown_rx,
-        Some(activity),
-    )
-    .await;
+    let res =
+        run_tun_engine_with_activity(tun, stack, cfg.engine, shutdown_rx, Some(activity)).await;
     let _ = shutdown_tx.send(true);
     signal_handle.abort();
     if tokio::time::timeout(Duration::from_secs(5), &mut monitor_handle)

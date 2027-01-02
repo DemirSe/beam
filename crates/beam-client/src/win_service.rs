@@ -34,10 +34,7 @@ use std::time::Duration;
 
 use beam_sys::windows::pipe::{CancelEvent, DEFAULT_PIPE_NAME};
 use beam_sys::windows::service::{ServiceEvent, ServiceState, ServiceStatusHandle, run_service};
-use beam_tun::{
-    ProxyTcpStack, TunTransport, TunnelActivity, V2EngineConfig,
-    run_tun_engine_with_activity_and_transport,
-};
+use beam_tun::{ProxyTcpStack, TunnelActivity, run_tun_engine_with_activity};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
@@ -45,7 +42,7 @@ use crate::config::{ClientFileConfig, ConfigError, ValidatedConfig};
 use crate::win_health::{StatusPublisher, spawn_windows_network_monitor};
 use crate::win_ipc::{
     IpcRequest, IpcStatus, format_err_reply, format_ok_reply, format_status_reply,
-    import_vless_link_to_toml, read_allowed_user_sid, run_ipc_server_thread, write_config_atomic,
+    import_beam2_link_to_toml, read_allowed_user_sid, run_ipc_server_thread, write_config_atomic,
 };
 use crate::win_routes::{ActivePhysicalInterface, WindowsRouteGuard, cleanup_persisted_routes};
 use crate::win_tun::AsyncWinTun;
@@ -160,12 +157,12 @@ impl Agent {
         let mut auto_connect = false;
         match load_config_if_present(config_path) {
             Ok(Some(config)) => {
-                initial.server = Some(config.engine.client.server_addr);
+                initial.server = config.primary_server_addr();
                 auto_connect = config.auto_connect;
             }
             Ok(None) => info!(
                 path = %config_path.display(),
-                "no client config yet; waiting for a vless:// import"
+                "no client config yet; waiting for a beam2:// import"
             ),
             Err(message) => {
                 warn!(%message, "client config is not usable");
@@ -614,10 +611,8 @@ async fn start_tunnel_with_config(
     power_resume_rx: watch::Receiver<u64>,
 ) -> Result<Running, String> {
     let server_addr = config
-        .v2
-        .as_ref()
-        .and_then(|v2| v2.server_candidates.first().copied())
-        .unwrap_or(config.engine.client.server_addr);
+        .primary_server_addr()
+        .ok_or_else(|| "v2 link has no server candidate".to_owned())?;
     let auto_route = config.auto_route;
     let mtu = config.mtu;
     let strict_kill_switch = config.strict_kill_switch;
@@ -657,20 +652,13 @@ async fn start_tunnel_with_config(
         // own sockets (`connect_candidate` selects by candidate family).
         let protector_v4 = active_if.make_socket_protector(false);
         let protector_v6 = active_if.make_socket_protector(true);
-        config.engine.client.socket_protector = Some(Arc::clone(&protector_v4));
-        config.engine.client.socket_protector_v6 = Some(Arc::clone(&protector_v6));
-        if let Some(v2) = config.v2.as_mut() {
-            v2.client.socket_protector = Some(protector_v4);
-            v2.client.socket_protector_v6 = Some(protector_v6);
-        }
+        config
+            .set_socket_protectors(Some(protector_v4), Some(protector_v6))
+            .map_err(|err| err.to_string())?;
     }
 
-    let transport = match config.v2.take() {
-        Some(v2) => TunTransport::v2(V2EngineConfig::new(v2.client, v2.server_candidates)),
-        None => TunTransport::V1,
-    };
-    let server_ips = transport.server_candidate_ips(&config.engine.client);
-    let monitor_candidates = transport.server_candidates(&config.engine.client);
+    let server_ips = config.engine.server_candidate_ips();
+    let monitor_candidates = config.engine.server_candidates();
     config.engine.route.exclude_ips = server_ips.clone().into();
 
     let guard = {
@@ -724,16 +712,9 @@ async fn start_tunnel_with_config(
 
     let stack = ProxyTcpStack::new(config.tcp_stack);
     let engine = tokio::spawn(async move {
-        run_tun_engine_with_activity_and_transport(
-            tun,
-            stack,
-            config.engine,
-            transport,
-            shutdown_rx,
-            Some(activity),
-        )
-        .await
-        .map_err(|err| err.to_string())
+        run_tun_engine_with_activity(tun, stack, config.engine, shutdown_rx, Some(activity))
+            .await
+            .map_err(|err| err.to_string())
     });
 
     Ok(Running {
@@ -835,7 +816,7 @@ fn queue(commands: &mpsc::Sender<Command>, command: Command, state: &str) -> Str
     }
 }
 
-/// Writes an imported `vless://` or `beam2://` link into the config, atomically.
+/// Writes an imported `beam2://` link into the config, atomically.
 ///
 /// An active tunnel keeps running: a new server only takes effect on the next
 /// `CONNECT` or `RESTART`, so a mistyped link cannot drop a working session.
@@ -853,14 +834,22 @@ fn import_link(shared: &Shared, link: &str) -> String {
             return format_err_reply("import_failed", &format!("cannot read config: {err}"));
         }
     };
-    let text = match import_vless_link_to_toml(link, &existing) {
+    let text = match import_beam2_link_to_toml(link, &existing) {
         Ok(text) => text,
         Err(message) => return format_err_reply("import_failed", &message),
     };
     // The imported text is already validated; re-parsing reads the address the
     // reply reports and keeps the two checks in one place.
     let server = match ClientFileConfig::parse_and_validate_bounded(&text) {
-        Ok(config) => config.engine.client.server_addr,
+        Ok(config) => match config.primary_server_addr() {
+            Some(server) => server,
+            None => {
+                return format_err_reply(
+                    "import_failed",
+                    "imported config has no server candidate",
+                );
+            }
+        },
         Err(_) => return format_err_reply("import_failed", "imported config does not validate"),
     };
     if let Err(err) = write_config_atomic(&shared.config_path, &text) {
@@ -907,7 +896,7 @@ async fn load_config_async(path: &Path) -> Result<ValidatedConfig, String> {
 }
 
 /// Replaces a TOML parse error, which quotes the offending source line and
-/// can carry the UUID or the REALITY key, with a fixed message.
+/// can carry the link or key, with a fixed message.
 fn redact_config_error(err: ConfigError) -> String {
     match err {
         ConfigError::Toml(_) => "config is not valid TOML".to_owned(),

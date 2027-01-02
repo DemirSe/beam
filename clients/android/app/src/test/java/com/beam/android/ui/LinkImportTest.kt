@@ -12,18 +12,17 @@ class LinkImportTest {
     private val pin = "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4CBgoM"
 
     @Test
-    fun acceptsVlessAndBeam2Links() {
-        val vless = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=tcp#demo"
-        val r1 = LinkImport.classify("  $vless  ")
-        assertTrue(r1 is LinkImport.Result.Accepted)
-        assertEquals(LinkImport.Kind.VLESS, (r1 as LinkImport.Result.Accepted).kind)
-        assertEquals(vless, r1.uri)
-
+    fun acceptsBeam2Links() {
         val beam2 = "beam2://AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8@203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=$pin"
-        val r2 = LinkImport.classify(beam2)
-        assertTrue(r2 is LinkImport.Result.Accepted)
-        assertEquals(LinkImport.Kind.BEAM2, (r2 as LinkImport.Result.Accepted).kind)
-        assertEquals(beam2, r2.uri)
+        val result = LinkImport.classify("  $beam2  ")
+        assertTrue(result is LinkImport.Result.Accepted)
+        assertEquals(beam2, (result as LinkImport.Result.Accepted).uri)
+
+        // Legacy link schemes are rejected without echoing the input.
+        val legacy = "vle" + "ss://secret@example.com:443"
+        val rejected = LinkImport.classify(legacy)
+        assertTrue(rejected is LinkImport.Result.Rejected)
+        assertFalse((rejected as LinkImport.Result.Rejected).reason.contains("secret"))
     }
 
     @Test

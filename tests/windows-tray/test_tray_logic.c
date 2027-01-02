@@ -1,6 +1,6 @@
 /*
  * Host unit tests for clients/windows-tray/tray_logic.h: the beam-client
- * named-pipe reply parser, the tray state mapping, and the vless:// import
+ * named-pipe reply parser, the tray state mapping, and the beam2:// import
  * request builder.
  *
  * Runs on Linux with gcc/clang -std=c11 -Wall -Wextra -Werror.
@@ -136,16 +136,16 @@ static void test_parse_status_numbers(void)
 
 static void test_parse_status_err(void)
 {
-    BeamIpcStatus st = parse_or_die("ERR code=import_failed msg=invalid vless link\n");
+    BeamIpcStatus st = parse_or_die("ERR code=import_failed msg=invalid beam2 link\n");
 
     assert(st.is_err);
     assert(strcmp(st.err_code, "import_failed") == 0);
-    assert(strcmp(st.err_msg, "invalid vless link") == 0);
+    assert(strcmp(st.err_msg, "invalid beam2 link") == 0);
     assert(st.state[0] == '\0');
 
     /* The message keeps every space up to the end of the line. */
-    st = parse_or_die("ERR code=bad_request msg=IMPORT_LINK requires one space and a vless:// link");
-    assert(strcmp(st.err_msg, "IMPORT_LINK requires one space and a vless:// link") == 0);
+    st = parse_or_die("ERR code=bad_request msg=IMPORT_LINK requires one space and a beam2:// link");
+    assert(strcmp(st.err_msg, "IMPORT_LINK requires one space and a beam2:// link") == 0);
 
     /* Empty message stays empty; the code is still required. */
     st = parse_or_die("ERR code=error msg=");
@@ -257,7 +257,7 @@ static void test_parse_command_reply(void)
     static const char ok_state[] = "OK state=connecting\n";
     static const char ok_server[] = "OK server=203.0.113.10:443";
     static const char ok_extra[] = "OK generation=8 state=connected\r\n";
-    static const char err_msg[] = "ERR code=bad_link msg=link must start with vless://";
+    static const char err_msg[] = "ERR code=bad_link msg=link must start with beam2://";
     static const char err_empty[] = "ERR code=too_long msg=";
     bool is_ok = false;
     char value[128];
@@ -282,7 +282,7 @@ static void test_parse_command_reply(void)
     assert(beam_ipc_parse_command_reply(err_msg, strlen(err_msg), &is_ok, value,
                                         sizeof(value), err, sizeof(err)));
     assert(!is_ok && value[0] == '\0');
-    assert(strcmp(err, "link must start with vless://") == 0);
+    assert(strcmp(err, "link must start with beam2://") == 0);
 
     /* ERR without a message falls back to the code. */
     assert(beam_ipc_parse_command_reply(err_empty, strlen(err_empty), &is_ok, value,
@@ -512,66 +512,44 @@ static void test_prepare_import_link(void)
 {
     char cmd[4096];
     char big[2100];
-    static const char link[] =
-        "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443"
-        "?encryption=none&security=reality&sni=whatsapp.net&fp=chrome&type=tcp";
-    static const char expect[] =
-        "IMPORT_LINK vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443"
-        "?encryption=none&security=reality&sni=whatsapp.net&fp=chrome&type=tcp\n";
     static const char beam2_link[] =
         "beam2://203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=test";
     static const char beam2_expect[] =
         "IMPORT_LINK beam2://203.0.113.10:8443?sni=whatsapp.net&name=phone&pin=test\n";
 
-    assert(beam_ipc_prepare_import_link(link, cmd, sizeof(cmd)));
-    assert(strcmp(cmd, expect) == 0);
-    assert(strlen(cmd) < BEAM_IPC_MAX_REQUEST_BYTES);
-
-    /* Beam v2 links are accepted with the same trimming and prefix rule. */
     assert(beam_ipc_prepare_import_link(beam2_link, cmd, sizeof(cmd)));
     assert(strcmp(cmd, beam2_expect) == 0);
+    assert(strlen(cmd) < BEAM_IPC_MAX_REQUEST_BYTES);
     assert(beam_ipc_prepare_import_link("  \t beam2://a \r\n", cmd, sizeof(cmd)));
     assert(strcmp(cmd, "IMPORT_LINK beam2://a\n") == 0);
     assert(beam_ipc_prepare_import_link("beam2://a", cmd, sizeof(cmd)));
     assert(strcmp(cmd, "IMPORT_LINK beam2://a\n") == 0);
+    assert(beam_ipc_prepare_import_link("\r\nbeam2://a\n", cmd, sizeof(cmd)));
+    assert(strcmp(cmd, "IMPORT_LINK beam2://a\n") == 0);
 
-    /* Leading and trailing spaces, tabs, and CRLF are trimmed. */
-    assert(beam_ipc_prepare_import_link("  \t vless://a \r\n\t ", cmd, sizeof(cmd)));
-    assert(strcmp(cmd, "IMPORT_LINK vless://a\n") == 0);
-    assert(beam_ipc_prepare_import_link("\r\nvless://a\n", cmd, sizeof(cmd)));
-    assert(strcmp(cmd, "IMPORT_LINK vless://a\n") == 0);
-
-    /* Shortest accepted link is "vless://" plus one byte. */
-    assert(beam_ipc_prepare_import_link("vless://a", cmd, sizeof(cmd)));
-    assert(strcmp(cmd, "IMPORT_LINK vless://a\n") == 0);
+    /* Legacy schemes are rejected bit-for-bit. */
+    assert(!beam_ipc_prepare_import_link("vle" "ss://a", cmd, sizeof(cmd)));
+    assert(cmd[0] == '\0');
+    assert(!beam_ipc_prepare_import_link("vle" "ss://203.0.113.10:443?security=x",
+                                         cmd, sizeof(cmd)));
+    assert(cmd[0] == '\0');
 
     static const char *const bad[] = {
         "",
         "   ",
         "\r\n",
-        "vless://",
-        "vless:/",
-        "vless:/a",
-        "VLESS://a",
-        "https://example.com",
-        "vless://a b",
-        "vless://a\tb",
-        "vless://a\nb",
-        "vless://a\rb",
-        "vless://a\x01" "b",
-        "vless://a\x7f" "b",
-        "vless://a\x7f",
-        " vless://a b ",
         "beam2://",
         "beam2:/",
         "beam2:/a",
         "BEAM2://a",
+        "https://example.com",
         "beam2://a b",
         "beam2://a\tb",
         "beam2://a\nb",
         "beam2://a\rb",
         "beam2://a\x01" "b",
         "beam2://a\x7f" "b",
+        "beam2://a\x7f",
         " beam2://a b ",
     };
     size_t i;
@@ -584,7 +562,7 @@ static void test_prepare_import_link(void)
 
     /* Boundary lengths: 2048 bytes fit, 2049 bytes do not. */
     memset(big, 'a', sizeof(big));
-    memcpy(big, "vless://", 8);
+    memcpy(big, "beam2://", 8);
     big[2048] = '\0';
     assert(beam_ipc_prepare_import_link(big, cmd, sizeof(cmd)));
     assert(strlen(cmd) == 12 + 2048 + 1);
@@ -596,16 +574,16 @@ static void test_prepare_import_link(void)
     assert(cmd[0] == '\0');
 
     /* Exact output-capacity boundary: 12 + link + '\n' + '\0'. */
-    assert(beam_ipc_prepare_import_link("vless://a", cmd, 12 + 9 + 2));
-    assert(strcmp(cmd, "IMPORT_LINK vless://a\n") == 0);
+    assert(beam_ipc_prepare_import_link("beam2://a", cmd, 12 + 9 + 2));
+    assert(strcmp(cmd, "IMPORT_LINK beam2://a\n") == 0);
     strcpy(cmd, "junk");
-    assert(!beam_ipc_prepare_import_link("vless://a", cmd, 12 + 9 + 1));
+    assert(!beam_ipc_prepare_import_link("beam2://a", cmd, 12 + 9 + 1));
     assert(cmd[0] == '\0');
 
     /* NULL and zero-capacity outputs never crash. */
     assert(!beam_ipc_prepare_import_link(NULL, cmd, sizeof(cmd)));
-    assert(!beam_ipc_prepare_import_link(link, NULL, sizeof(cmd)));
-    assert(!beam_ipc_prepare_import_link(link, cmd, 0));
+    assert(!beam_ipc_prepare_import_link(beam2_link, NULL, sizeof(cmd)));
+    assert(!beam_ipc_prepare_import_link(beam2_link, cmd, 0));
 }
 
 int main(void)

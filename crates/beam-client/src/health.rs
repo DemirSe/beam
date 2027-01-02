@@ -86,7 +86,7 @@ impl Drop for StatusFileGuard {
 /// 2. Reconciles excluded routes (including after same-Wi-Fi suspend/resume or
 ///    brief `<2s` link flaps) while keeping the TUN fail-closed.
 /// 3. Increments `network_reset_tx` so `beam-tun` sends immediate TCP RSTs,
-///    resets XUDP mux, and refreshes local DNS cache/upstream.
+///    resets the v2 mux, and refreshes local DNS cache/upstream.
 /// 4. Tracks liveness from live tunnel dials (`TunnelActivity`) during active
 ///    traffic, falling back to jittered reachability probes only when idle or
 ///    recovering from outages, publishing timestamped status + RTT for `beam-tray`.
@@ -343,7 +343,7 @@ pub fn spawn_network_monitor(
                     None => RECENT_ACTIVITY_WINDOW,
                 };
                 // Authenticated dials are the only trustworthy liveness signal: a
-                // bare TCP connect can succeed while REALITY/VLESS dials fail (wrong
+                // bare TCP connect can succeed while v2 dials fail (wrong
                 // key, expired short id, broken server), so a consecutive failure
                 // streak overrides a successful probe instead of reporting green.
                 // The streak uses the shorter degraded window so one brief blip does
@@ -1073,7 +1073,7 @@ mod tests {
 
         for _ in 0..DEGRADED_DIAL_FAILURE_STREAK {
             activity.record_dial_failure(beam_tun::DialFailure {
-                stage: beam_tun::DialFailureStage::RealityHandshake,
+                stage: beam_tun::DialFailureStage::TlsHandshake,
                 kind: beam_tun::DialFailureKind::Other,
             });
         }

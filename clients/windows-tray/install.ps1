@@ -588,12 +588,12 @@ function Invoke-Install {
         }
         Write-Host "  [OK] client.toml passed beam-client.exe --check." -ForegroundColor Green
     } else {
-        Write-Host "No client.toml found; proceeding with clean fresh install (import a vless:// link in the tray after install)." -ForegroundColor Yellow
+        Write-Host "No client.toml found; proceeding with clean fresh install (import a beam2:// link in the tray after install)." -ForegroundColor Yellow
     }
 
     $legacyConfigJson = Join-Path $InstallDir "config.json"
     if (Test-Path -LiteralPath $legacyConfigJson) {
-        Write-Warning "Legacy sing-box config.json detected at '$legacyConfigJson'. The native client uses client.toml; import your vless:// link via the tray menu."
+        Write-Warning "Legacy sing-box config.json detected at '$legacyConfigJson'. The native client uses client.toml; import your beam2:// link via the tray menu."
     }
 
     # Upgrade / legacy cleanup.

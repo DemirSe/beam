@@ -9,13 +9,13 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beam_core::client::SocketProtector;
+use beam_core::socket::SocketProtector;
 use beam_sys::LinuxTun;
-use beam_tun::engine::run_tun_engine_with_telemetry_and_candidate_epoch_and_transport;
-use beam_tun::{EngineTelemetry, ProxyTcpStack, TunTransport, V2EngineConfig};
+use beam_tun::engine::run_tun_engine_with_telemetry_and_candidate_epoch;
+use beam_tun::{EngineTelemetry, ProxyTcpStack, V2EngineConfig};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
@@ -125,13 +125,6 @@ struct TelemetryFingerprint {
     dial_throttled_drops: u64,
     tun_tx_full_drops: u64,
     udp_drops: u64,
-    pool_hits: u64,
-    pool_misses: u64,
-    warm_attempted: u64,
-    warm_spawned: u64,
-    warm_consumed: u64,
-    warm_wasted: u64,
-    pool_late_failures: u64,
 }
 
 /// Synchronized lifecycle state of an [`AndroidEngine`].
@@ -152,21 +145,16 @@ pub struct AndroidEngine {
     runtime: Mutex<Option<Runtime>>,
     shutdown_tx: watch::Sender<bool>,
     /// Path epoch: bumped only on a real physical network change. The
-    /// engine resets TCP flows, XUDP sessions, the DNS cache, and the
-    /// REALITY pool, then allows one gated warm refill.
+    /// engine resets TCP flows, UDP sessions, and the DNS cache.
     path_epoch_tx: watch::Sender<u64>,
     /// Candidate epoch: bumped only when the server dial candidates were
     /// re-resolved (e.g. after a handover). The engine swaps
     /// `exclude_ips` and future dial candidates and resets nothing.
     candidate_epoch_tx: watch::Sender<u64>,
-    /// Whole Happy Eyeballs candidate snapshot (primary first), replaced
-    /// wholesale under one lock on every network-change re-resolution, so
-    /// readers never see a torn primary/extras pair.
-    server_candidates_override: Arc<RwLock<Vec<SocketAddr>>>,
-    /// Shared v2 candidate list when the v2 transport is active, updated on
-    /// network-change and candidate-only re-resolution.
-    v2_config: Option<Arc<V2EngineConfig>>,
-    /// Configured upstream port from the selected transport's candidates.
+    /// Shared v2 transport configuration, updated on network-change and
+    /// candidate-only re-resolution.
+    v2_config: Arc<V2EngineConfig>,
+    /// Configured upstream port from the initial candidate list.
     server_port: u16,
     telemetry: Arc<EngineTelemetry>,
     telemetry_cache: Mutex<(Option<TelemetryFingerprint>, String)>,
@@ -285,21 +273,14 @@ impl AndroidEngine {
         let (path_epoch_tx, path_epoch_rx) = watch::channel(0_u64);
         let (candidate_epoch_tx, candidate_epoch_rx) = watch::channel(0_u64);
         let crate::config::AndroidEngineParts {
-            config: mut engine_config,
+            config: engine_config,
             transport,
         } = config.build_engine_parts(socket_protector, Some(path_epoch_rx))?;
-        let server_candidates = transport.server_candidates(&engine_config.client);
-        let Some(&first_candidate) = server_candidates.first() else {
+        let Some(first_candidate) = transport.server_candidates().first().copied() else {
             return Err(ConfigError::Unresolved.into());
         };
         let server_port = first_candidate.port();
-        let server_candidates_override = Arc::new(RwLock::new(server_candidates));
-        engine_config.client.server_candidates_override =
-            Some(Arc::clone(&server_candidates_override));
-        let v2_config = match &transport {
-            TunTransport::V1 => None,
-            TunTransport::V2(config) => Some(Arc::clone(config)),
-        };
+        let v2_config = Arc::clone(&transport);
         let telemetry = Arc::new(if engine_config.dns.is_some() {
             EngineTelemetry::with_dns()
         } else {
@@ -343,11 +324,10 @@ impl AndroidEngine {
             Arc::clone(&callback_dispatch),
             on_state.clone(),
             async move {
-                match run_tun_engine_with_telemetry_and_candidate_epoch_and_transport(
+                match run_tun_engine_with_telemetry_and_candidate_epoch(
                     tun,
                     stack,
                     engine_config,
-                    transport,
                     shutdown_rx,
                     task_telemetry,
                     Some(candidate_epoch_rx),
@@ -371,7 +351,6 @@ impl AndroidEngine {
             shutdown_tx,
             path_epoch_tx,
             candidate_epoch_tx,
-            server_candidates_override,
             v2_config,
             server_port,
             telemetry,
@@ -383,29 +362,26 @@ impl AndroidEngine {
     }
 
     /// Updates whether the Android screen is interactive (screen on/off).
-    /// When `false`, speculative REALITY pool pre-warming pauses while existing
-    /// push/notification connections remain untouched.
+    /// Existing push/notification connections remain untouched.
     pub fn set_interactive(&self, interactive: bool) {
         self.telemetry.activity.set_interactive(interactive);
     }
 
-    /// Updates whether Android battery-saver mode is active. While active,
-    /// speculative REALITY pool pre-warming pauses; user dials are unaffected.
+    /// Updates whether Android battery-saver mode is active.
     pub fn set_battery_saver(&self, battery_saver: bool) {
         self.telemetry.activity.set_battery_saver(battery_saver);
     }
 
     /// Bumps the network-reset generation so the engine resets TCP flows,
-    /// XUDP sessions, and the local DNS cache after a network switch.
+    /// UDP sessions, and the local DNS cache after a network switch.
     pub fn notify_network_change(&self) {
         self.notify_network_change_with_server_ip(None);
     }
 
     /// Port of the current primary candidate, from the configured transport.
     fn current_server_port(&self) -> u16 {
-        self.server_candidates_override
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.v2_config
+            .server_candidates()
             .first()
             .map_or(self.server_port, SocketAddr::port)
     }
@@ -465,14 +441,7 @@ impl AndroidEngine {
                 deduped.push(addr);
             }
         }
-        *self
-            .server_candidates_override
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = deduped.clone();
-        if let Some(v2) = self.v2_config.as_ref() {
-            v2.update_server_candidates(deduped);
-        }
-        true
+        self.v2_config.update_server_candidates(deduped)
     }
 
     fn bump_path_epoch(&self) {
@@ -490,27 +459,25 @@ impl AndroidEngine {
     /// Updates the server candidates when a freshly resolved list is
     /// provided, then bumps the path epoch. An empty list only bumps the
     /// path epoch. The engine swaps the whole candidate set into
-    /// `exclude_ips`, resets flows/pool/DNS, and races every candidate
+    /// `exclude_ips`, resets flows and DNS, and races every candidate
     /// with Happy Eyeballs.
     pub fn notify_network_change_with_server_addrs(&self, candidates: Vec<SocketAddr>) {
         self.store_server_candidates(candidates);
         // Deliberately do NOT clear the consecutive dial-failure streak here
         // (or in the engine's network-reset handler): that handler clears
-        // only the DialGate outage backoff and invalidates the REALITY pool,
-        // so a fresh dial proceeds immediately as a probe while a tunnel
-        // that was `STATE_DEGRADED` before the handover stays degraded until
-        // that first fresh dial succeeds. Pooled successes do not clear the
-        // streak, and the reset invalidates the pool first anyway.
+        // only the DialGate outage backoff, so a fresh dial proceeds
+        // immediately as a probe while a tunnel that was `STATE_DEGRADED`
+        // before the handover stays degraded until that first fresh dial
+        // succeeds.
         self.bump_path_epoch();
         self.refresh_state();
     }
 
     /// Candidate-only update: stores a freshly resolved candidate set and
     /// bumps only the candidate epoch. The engine swaps `exclude_ips` and
-    /// future dial candidates; active TCP/UDP flows, the DNS cache, and
-    /// the REALITY pool stay untouched (no second RST wave after a
-    /// handover whose path reset already fired). An empty list stores
-    /// and bumps nothing.
+    /// future dial candidates; active TCP/UDP flows and the DNS cache stay
+    /// untouched (no second RST wave after a handover whose path reset
+    /// already fired). An empty list stores and bumps nothing.
     pub fn update_server_candidates(&self, candidates: Vec<SocketAddr>) {
         if self.store_server_candidates(candidates) {
             self.bump_candidate_epoch();
@@ -591,7 +558,7 @@ impl AndroidEngine {
     /// streak marks it [`STATE_DEGRADED`], or the engine task exits and marks
     /// it [`STATE_DISCONNECTED`]. Once degraded, the engine stays degraded
     /// until a fresh upstream dial succeeds; a network reset preserves the
-    /// streak (it clears only the dial-gate backoff and the pool).
+    /// streak (it clears only the dial-gate backoff).
     pub fn refresh_state(&self) -> u8 {
         // Fast path under the lifecycle lock only: a poll that finds the
         // derived state unchanged must not queue behind a slow callback
@@ -648,12 +615,6 @@ impl AndroidEngine {
             .saturating_add(drops.tcp_rx_overflow)
             .saturating_add(udp_drops);
         let activity = &self.telemetry.activity;
-        // Warm-pool counters (all-zero when no pool is attached): consumed
-        // counts only successful pooled VLESS opens; wasted is every spawned
-        // stream that was parked but never consumed (TTL, peer-gone,
-        // invalidated, or failed open), so `warm_wasted / warm_spawned` is
-        // the true wasted-warm ratio.
-        let warm = activity.warm_pool_stats().unwrap_or_default();
         let last_rtt_ms = activity.recent_rtt(RTT_MAX_AGE);
         let state = self.refresh_state();
         let fingerprint = TelemetryFingerprint {
@@ -670,13 +631,6 @@ impl AndroidEngine {
             dial_throttled_drops: drops.dial_throttled,
             tun_tx_full_drops: drops.tun_tx_full,
             udp_drops,
-            pool_hits: activity.pool_hits(),
-            pool_misses: activity.pool_misses(),
-            warm_attempted: warm.warm_attempted,
-            warm_spawned: warm.warm_spawned,
-            warm_consumed: warm.warm_consumed,
-            warm_wasted: warm.warm_wasted(),
-            pool_late_failures: activity.pool_late_failures(),
         };
         let mut cache = self
             .telemetry_cache
@@ -704,19 +658,12 @@ impl AndroidEngine {
         }
         let _ = write!(
             out,
-            ",\"state\":{state},\"consecutive_dial_failures\":{},\"tcp_limit_drops\":{},\"dial_throttled_drops\":{},\"tun_tx_full_drops\":{},\"udp_drops\":{},\"pool_hits\":{},\"pool_misses\":{},\"warm_attempted\":{},\"warm_spawned\":{},\"warm_consumed\":{},\"warm_wasted\":{},\"pool_late_failures\":{}}}",
+            ",\"state\":{state},\"consecutive_dial_failures\":{},\"tcp_limit_drops\":{},\"dial_throttled_drops\":{},\"tun_tx_full_drops\":{},\"udp_drops\":{}}}",
             fingerprint.consecutive_dial_failures,
             fingerprint.tcp_limit_drops,
             fingerprint.dial_throttled_drops,
             fingerprint.tun_tx_full_drops,
             fingerprint.udp_drops,
-            fingerprint.pool_hits,
-            fingerprint.pool_misses,
-            fingerprint.warm_attempted,
-            fingerprint.warm_spawned,
-            fingerprint.warm_consumed,
-            fingerprint.warm_wasted,
-            fingerprint.pool_late_failures,
         );
         cache.0 = Some(fingerprint);
         cache.1 = out.clone();
@@ -783,7 +730,7 @@ impl Drop for AndroidEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TEST_VLESS_URI;
+    use crate::TEST_V2_URI;
     use beam_tun::{DialFailure, DialFailureKind, DialFailureStage};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -798,9 +745,13 @@ mod tests {
 
     fn test_config() -> AndroidEngineConfig {
         AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(TEST_V2_URI.to_owned()),
             ..AndroidEngineConfig::default()
         }
+    }
+
+    fn candidates(engine: &AndroidEngine) -> Vec<SocketAddr> {
+        engine.v2_config.server_candidates()
     }
 
     /// Builds an engine over a socket pair. The returned peer keeps the
@@ -911,10 +862,6 @@ mod tests {
             "network reset must not flash CONNECTED in {states:?}"
         );
 
-        // A pooled success also must not clear the streak.
-        engine.telemetry.activity.record_pooled_dial_success();
-        assert_eq!(engine.refresh_state(), STATE_DEGRADED);
-
         // Only a fresh dial success clears it.
         engine.telemetry.activity.record_dial_success(11);
         assert_eq!(engine.refresh_state(), STATE_CONNECTED);
@@ -941,13 +888,7 @@ mod tests {
             on_state: None,
         })
         .expect("v2 engine start");
-        let snapshot = || {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = || candidates(&engine);
         assert_eq!(
             snapshot(),
             vec![SocketAddr::new(
@@ -979,7 +920,7 @@ mod tests {
             on_state: None,
         })
         .expect("v2 engine start");
-        let v2 = engine.v2_config.as_ref().expect("v2 config").clone();
+        let v2 = Arc::clone(&engine.v2_config);
         assert_eq!(
             v2.server_candidates(),
             vec![SocketAddr::new(
@@ -1026,34 +967,6 @@ mod tests {
     }
 
     #[test]
-    fn v1_candidate_updates_leave_v2_inactive() {
-        let (engine, _peer) = test_engine(None);
-        assert!(engine.v2_config.is_none());
-        let original = engine
-            .server_candidates_override
-            .read()
-            .expect("candidates override read")
-            .clone();
-        assert_eq!(original[0].port(), 443);
-
-        engine.update_server_ips(Some("203.0.113.88"));
-        assert_eq!(
-            *engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read"),
-            vec![SocketAddr::new(
-                "203.0.113.88".parse::<IpAddr>().expect("v4"),
-                443
-            )]
-        );
-        assert!(engine.v2_config.is_none());
-        assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
-        assert_eq!(*engine.path_epoch_tx.borrow(), 0);
-        engine.stop();
-    }
-
-    #[test]
     fn stop_finishes_within_the_shutdown_deadline() {
         let (engine, _peer) = test_engine(None);
         let stopped_at = Instant::now();
@@ -1085,13 +998,6 @@ mod tests {
             "dial_throttled_drops",
             "tun_tx_full_drops",
             "udp_drops",
-            "pool_hits",
-            "pool_misses",
-            "warm_attempted",
-            "warm_spawned",
-            "warm_consumed",
-            "warm_wasted",
-            "pool_late_failures",
         ] {
             assert!(value.get(key).is_some_and(|field| field.is_u64()), "{key}");
         }
@@ -1101,13 +1007,6 @@ mod tests {
             "dial_throttled_drops",
             "tun_tx_full_drops",
             "udp_drops",
-            "pool_hits",
-            "pool_misses",
-            "warm_attempted",
-            "warm_spawned",
-            "warm_consumed",
-            "warm_wasted",
-            "pool_late_failures",
         ] {
             assert_eq!(value[key], 0, "{key}");
         }
@@ -1121,9 +1020,9 @@ mod tests {
         assert_eq!(value["bytes_tx"], 0);
         assert_eq!(value["bytes_rx"], 0);
         assert_eq!(value["drops"], 0);
-        assert!(!json.contains("vless"));
+        assert!(!json.contains("beam2"));
         assert!(!json.contains("203.0.113.10"));
-        assert!(!json.contains("b831381d"));
+        assert!(!json.contains("AwoRGB8mLTQ7"));
         engine.stop();
     }
 
@@ -1138,30 +1037,18 @@ mod tests {
         let third = engine.telemetry_json();
         assert_ne!(second, third);
         assert!(third.contains("\"last_rtt_ms\":7"));
-        // Pool counters are part of the fingerprint too.
-        engine.telemetry.activity.record_pool_hit();
+        // Drop counters are part of the fingerprint too.
+        engine.telemetry.drops.tun_tx_full.add(1);
         let fourth = engine.telemetry_json();
         assert_ne!(third, fourth);
-        assert!(fourth.contains("\"pool_hits\":1"));
+        assert!(fourth.contains("\"tun_tx_full_drops\":1"));
         engine.stop();
     }
 
     #[test]
-    fn telemetry_json_splits_drops_pool_and_streak_and_invalidates_cache() {
+    fn telemetry_json_splits_drops_and_streak_and_invalidates_cache() {
         let (engine, _peer) = test_engine(None);
         let baseline = engine.telemetry_json();
-
-        // A pool-counter-only change must not serve the cached render.
-        engine.telemetry.activity.record_pool_hit();
-        engine.telemetry.activity.record_pool_miss();
-        engine.telemetry.activity.record_pool_miss();
-        let pooled = engine.telemetry_json();
-        assert_ne!(pooled, baseline);
-        let value: serde_json::Value = serde_json::from_str(&pooled).expect("telemetry JSON");
-        assert_eq!(value["pool_hits"], 1);
-        assert_eq!(value["pool_misses"], 2);
-        assert_eq!(value["consecutive_dial_failures"], 0);
-        assert_eq!(value["drops"], 0);
 
         // Split drop counters, plus the reassembly / dial-throttled / UDP
         // categories that must fold into the total `drops` count.
@@ -1176,7 +1063,7 @@ mod tests {
         // Successful reassemblies are not drops and must not be counted.
         engine.telemetry.drops.reassembled.add(100);
         let dropped = engine.telemetry_json();
-        assert_ne!(dropped, pooled);
+        assert_ne!(dropped, baseline);
         let value: serde_json::Value = serde_json::from_str(&dropped).expect("telemetry JSON");
         assert_eq!(value["tcp_limit_drops"], 1);
         assert_eq!(value["dial_throttled_drops"], 2);
@@ -1215,13 +1102,7 @@ mod tests {
     #[test]
     fn oversized_server_ip_list_is_ignored_without_storing_candidates() {
         let (engine, _peer) = test_engine(None);
-        let snapshot = || {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = || candidates(&engine);
         let before = snapshot();
         // 2000 copies of one valid address exceed the length bound; without
         // it the list would dedup to that single new candidate and store it.
@@ -1242,13 +1123,7 @@ mod tests {
     #[test]
     fn oversized_singular_server_ip_is_ignored_without_storing_candidates() {
         let (engine, _peer) = test_engine(None);
-        let snapshot = || {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = || candidates(&engine);
         let before = snapshot();
         // The singular form shares the list bound, applied before
         // trim: a valid address padded past the cap is ignored whole
@@ -1266,19 +1141,13 @@ mod tests {
     #[test]
     fn candidate_update_bumps_only_candidate_epoch_path_bumps_only_path() {
         let (engine, _peer) = test_engine(None);
-        let snapshot = || {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = || candidates(&engine);
         let port = snapshot()[0].port();
         assert_eq!(*engine.path_epoch_tx.borrow(), 0);
         assert_eq!(*engine.candidate_epoch_tx.borrow(), 0);
 
         // Candidate-only update (post-handover re-resolution): candidates
-        // change, but the path epoch that drives flow/pool/DNS resets in
+        // change, but the path epoch that drives flow/DNS resets in
         // beam-tun must not move, so no second RST wave can fire.
         engine.update_server_ips(Some("203.0.113.99,2001:db8::9"));
         assert_eq!(*engine.candidate_epoch_tx.borrow(), 1);
@@ -1325,7 +1194,7 @@ mod tests {
         let start = AndroidEngineStart {
             tun,
             config: AndroidEngineConfig {
-                vless_uri: "not-a-vless-link".to_owned(),
+                v2_uri: Some("not-a-beam2-link".to_owned()),
                 ..AndroidEngineConfig::default()
             },
             socket_protector: None,
@@ -1408,15 +1277,9 @@ mod tests {
     #[test]
     fn network_change_updates_server_ip_override_and_ignores_invalid() {
         let (engine, _peer) = test_engine(None);
-        let snapshot = || {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = || candidates(&engine);
         let original = snapshot()[0];
-        assert_eq!(original.port(), 443);
+        assert_eq!(original.port(), 8443);
 
         engine.notify_network_change_with_server_ip(Some("2001:db8::42"));
         let updated = snapshot()[0];
@@ -1441,13 +1304,7 @@ mod tests {
     #[test]
     fn network_change_updates_all_server_candidates() {
         let (engine, _peer) = test_engine(None);
-        let snapshot = |engine: &AndroidEngine| {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = candidates;
         let port = snapshot(&engine)[0].port();
         let first_ip: IpAddr = "2001:db8::42".parse().expect("v6");
         let first = SocketAddr::new(first_ip, port);
@@ -1480,13 +1337,7 @@ mod tests {
     #[test]
     fn network_change_dedups_before_the_candidate_cap() {
         let (engine, _peer) = test_engine(None);
-        let snapshot = |engine: &AndroidEngine| {
-            engine
-                .server_candidates_override
-                .read()
-                .expect("candidates override read")
-                .clone()
-        };
+        let snapshot = candidates;
         let port = snapshot(&engine)[0].port();
         // 16 copies of one IP must not starve the second distinct IP, via
         // either the `SocketAddr` form or the comma-string JNI form.

@@ -5,8 +5,8 @@
 UI, and the signed `wintun.dll` driver — with **no external
 proxy-core dependency**.
 
-Current release: `2.0.0`. The client accepts `vless://` and `beam2://` links,
-uses full-cone UDP over Beam v2, and shares a `12 MiB` receive / `1.5 MiB` send
+Current release: `2.0.0`. The client accepts `beam2://` links, uses full-cone
+UDP over Beam v2, and shares a `12 MiB` receive / `1.5 MiB` send
 heavy-socket `SocketBudget`. CI: 6/6 workflows (including `windows-build`)
 passed on the `2.0.0` version bump commit.
 
@@ -42,9 +42,9 @@ required beforehand.
    installer deploys the binaries into `%ProgramFiles%\beam\`, registers and
    starts the `BeamClient` Windows Service, records the desktop user's SID in
    `%ProgramData%\beam\allowed-user.sid`, and launches `beam-tray.exe`.
-2. Click the tray icon → **`Import vless:// or beam2:// link...`**, paste your
-   `vless://` or `beam2://` URI, and save. The service writes `%ProgramData%\beam\client.toml` with
-   `SYSTEM`/`Administrators`-only ACLs.
+2. Click the tray icon → **`Import beam2:// link...`**, paste your
+   `beam2://` URI, and save. The service writes `%ProgramData%\beam\client.toml`
+   with `SYSTEM`/`Administrators`-only ACLs.
 3. Click **`Connect`**.
 
 To remove everything cleanly, double-click **`uninstall.cmd`** (or run

@@ -17,7 +17,7 @@ use beam_android::config::{
 use beam_android::engine::{
     STATE_CONNECTED, STATE_CONNECTING, STATE_DEGRADED, STATE_DISCONNECTED, STATE_DISCONNECTING,
 };
-use beam_tun::{DnsUpstream, IpNet, MOBILE_XUDP_SHARDS, TcpStackConfig, UdpBridgeConfig};
+use beam_tun::{DnsUpstream, IpNet, TcpStackConfig, UdpBridgeConfig};
 use serde::Deserialize;
 
 const CORPUS: &str =
@@ -320,7 +320,7 @@ fn constants_match_the_limits_table() {
         MAX_MOBILE_TCP_CONNECTIONS
     );
     assert_eq!(limits.dns_cache_entries, MOBILE_DNS_CACHE_SIZE);
-    assert_eq!(limits.udp_shards, MOBILE_XUDP_SHARDS);
+    assert_eq!(limits.udp_shards, UdpBridgeConfig::mobile().max_shards);
     assert_eq!(
         UdpBridgeConfig::mobile().max_shards,
         limits.udp_shards,
@@ -384,7 +384,10 @@ fn tun_dns_peer_matches_kotlin_vpn_config_builder() {
         .expect("VpnConfigBuilder.TUN_DNS_IPV4 must be a valid IPv4 address");
 
     let cfg = AndroidEngineConfig {
-        vless_uri: "vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?security=reality&pbk=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE&sni=example.com&sid=01020304&flow=xtls-rprx-vision".to_owned(),
+        v2_uri: Some(
+            "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@198.51.100.1:8443?sni=example.com&pin=ERERERERERERERERERERERERERERERERERERERERERE"
+                .to_owned(),
+        ),
         server_ip: Some("198.51.100.1".to_owned()),
         doh_url: "https://1.1.1.1/dns-query".to_owned(),
         tun_dns_ipv4: kotlin_dns.to_owned(),

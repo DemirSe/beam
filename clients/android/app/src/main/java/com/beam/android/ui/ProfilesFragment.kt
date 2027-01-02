@@ -22,9 +22,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import com.beam.android.R
 import com.beam.android.databinding.FragmentProfilesBinding
 import com.beam.android.storage.EncryptedProfileStore
-import com.beam.android.storage.ProfileKind
 import com.beam.android.storage.VlessProfile
-import com.beam.android.vpn.BeamNativeBridge
 import com.beam.android.vpn.BeamVpnService
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
@@ -35,12 +33,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 /**
  * Saved profiles. The list shows only the profile name and `host:port`; the
- * raw `vless://` or `beam2://` URI (UUID, SNI, keys) never reaches the UI or
- * Logcat.
+ * raw `beam2://` URI (key and certificate pin) never reaches the UI or Logcat.
  */
 class ProfilesFragment : Fragment() {
 
@@ -364,7 +360,6 @@ class ProfilesFragment : Fragment() {
                 serverHost = link.host,
                 serverPort = link.port,
                 createdAtMs = System.currentTimeMillis(),
-                kind = link.kind,
             )
             val saved = withContext(Dispatchers.IO) {
                 runCatching { store.saveProfileAndActivateIfNone(profile) }.isSuccess
@@ -381,63 +376,13 @@ class ProfilesFragment : Fragment() {
 
     private fun parseLink(uri: String): LinkInfo? {
         val classified = LinkImport.classify(uri) as? LinkImport.Result.Accepted ?: return null
-        return when (classified.kind) {
-            LinkImport.Kind.BEAM2 -> LinkImport.parseBeam2(classified.uri)?.let { info ->
-                LinkInfo(
-                    name = info.name.trim().ifEmpty { info.host },
-                    host = info.host,
-                    port = info.port,
-                    kind = ProfileKind.BEAM2,
-                )
-            }
-            LinkImport.Kind.VLESS -> parseVlessLink(classified.uri)
-        }
-    }
-
-    private fun parseVlessLink(uri: String): LinkInfo? =
-        when (val native = parseWithNative(uri)) {
-            is NativeParse.Ok -> native.info
-            NativeParse.Rejected -> null
-            NativeParse.Unavailable -> parseWithUri(uri)
-        }
-
-    /** Native parser from beam-core; falls back only when libbeam_android.so is unavailable. */
-    private fun parseWithNative(uri: String): NativeParse {
-        val raw = try {
-            BeamNativeBridge.nativeParseVlessLink(uri)
-        } catch (_: Throwable) {
-            return NativeParse.Unavailable
-        }
-        if (raw == null) return NativeParse.Unavailable
-        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return NativeParse.Unavailable
-        if (!json.optBoolean("ok")) return NativeParse.Rejected
-        val host = json.optString("server").trim()
-        if (host.isEmpty()) return NativeParse.Rejected
-        val port = json.optInt("port", DEFAULT_PORT).takeIf { it in 1..65535 } ?: DEFAULT_PORT
-        val name = json.optString("name").trim().takeIf { it.isNotEmpty() && it != "null" } ?: host
-        return NativeParse.Ok(LinkInfo(name, host, port, ProfileKind.VLESS))
-    }
-
-    /** Safe fallback so the UI still works when the native library is missing. */
-    private fun parseWithUri(uri: String): LinkInfo? = runCatching {
-        if (!uri.startsWith("vless://", ignoreCase = true)) return@runCatching null
-        val parsed = android.net.Uri.parse(uri)
-        // Same strictness as the beam-core parser: REALITY with key and SNI.
-        if (!parsed.getQueryParameter("security").equals("reality", ignoreCase = true)) {
-            return@runCatching null
-        }
-        if (parsed.getQueryParameter("pbk").isNullOrBlank()) return@runCatching null
-        if (parsed.getQueryParameter("sni").isNullOrBlank()) return@runCatching null
-        val host = parsed.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
-        val port = parsed.port.takeIf { it in 1..65535 } ?: DEFAULT_PORT
-        val fragment = parsed.fragment?.takeIf { it.isNotBlank() && it != "null" }
-        LinkInfo(
-            fragment?.let { android.net.Uri.decode(it) } ?: host,
-            host,
-            port,
-            ProfileKind.VLESS,
+        val info = LinkImport.parseBeam2(classified.uri) ?: return null
+        return LinkInfo(
+            name = info.name.trim().ifEmpty { info.host },
+            host = info.host,
+            port = info.port,
         )
-    }.getOrNull()
+    }
 
     private fun clipTunnelLink(context: Context): String? = runCatching {
         val manager = context.getSystemService(ClipboardManager::class.java) ?: return@runCatching null
@@ -459,20 +404,11 @@ class ProfilesFragment : Fragment() {
         val name: String,
         val host: String,
         val port: Int,
-        val kind: ProfileKind,
     )
-
-    /** Distinguishes a rejected link from a missing native library. */
-    private sealed interface NativeParse {
-        data class Ok(val info: LinkInfo) : NativeParse
-        object Rejected : NativeParse
-        object Unavailable : NativeParse
-    }
 
     private companion object {
         const val TAG = "ProfilesFragment"
-        const val MAX_LINK_LENGTH = 2048
+        const val MAX_LINK_LENGTH = 1024
         const val MAX_NAME_LENGTH = 64
-        const val DEFAULT_PORT = 443
     }
 }

@@ -11,7 +11,7 @@
 
     Each check prints exactly one line:
       check=<name> result=pass|fail|skip detail=<token>
-    where <token> carries no secret material (no link, UUID, pbk, sid,
+    where <token> carries no secret material (no link, key, pin,
     VPS host/IP, or config contents). A skip means CI could not reach the
     precondition (for example no Beam adapter because CONNECT never
     succeeded); a skip never fails the run by itself. Any fail, or any
@@ -24,7 +24,7 @@
     PowerShell 5.1 and 7 compatible. ASCII only. Bounded waits only.
 
 .EXAMPLE
-    $env:BEAM_LIVE_VLESS_LINK = 'vless://...'
+    $env:BEAM_LIVE_VLESS_LINK = 'beam2://...'
     pwsh -NoProfile -File scripts/windows-live-checks.ps1 -PackageDir C:\extracted-zip
 #>
 
@@ -797,7 +797,7 @@ function Restore-RealLink {
 function Test-HangRecovery {
     # Proves the health path notices a client that stays alive but can never
     # finish a handshake, then proves the tunnel recovers on the real link.
-    # A synthetic TEST-NET-1 server (192.0.2.1, same port and REALITY params
+    # A synthetic TEST-NET-1 server (192.0.2.1, same port, SNI, and pin
     # as the real link) is imported, CONNECTed, and polled for a bounded
     # window: STATUS must leave `connected` with a failure reason or a
     # dial_failures signal, the service process must stay alive, and its CPU
@@ -820,13 +820,13 @@ function Test-HangRecovery {
         Add-Check 'hang_recovery' 'skip' 'no_link'
         return
     }
-    $lm = [regex]::Match($script:RealLink, '^vless://([^@]+)@(\[[^\]]+\]|[^:/?#]+)(.*)$')
+    $lm = [regex]::Match($script:RealLink, '^beam2://([^@]+)@(\[[^\]]+\]|[^:/?#]+)(.*)$')
     if (-not $lm.Success) {
         Add-Check 'hang_recovery' 'skip' 'synthetic_build_failed'
         return
     }
-    $synthetic = 'vless://' + $lm.Groups[1].Value + '@192.0.2.1' + $lm.Groups[3].Value
-    if (($synthetic -eq $script:RealLink) -or ($synthetic -notmatch '^vless://')) {
+    $synthetic = 'beam2://' + $lm.Groups[1].Value + '@192.0.2.1' + $lm.Groups[3].Value
+    if (($synthetic -eq $script:RealLink) -or ($synthetic -notmatch '^beam2://')) {
         Add-Check 'hang_recovery' 'skip' 'synthetic_build_failed'
         return
     }
@@ -995,22 +995,22 @@ try {
     if ([string]::IsNullOrWhiteSpace($link)) {
         throw 'BEAM_LIVE_VLESS_LINK is empty or unset.'
     }
-    if ($link -notmatch '^vless://') {
-        throw 'BEAM_LIVE_VLESS_LINK does not start with vless://.'
+    if ($link -notmatch '^beam2://') {
+        throw 'BEAM_LIVE_VLESS_LINK does not start with beam2://.'
     }
     Write-Host 'secret_present=true'
     # Mask the whole link first so no future error path can echo any of it.
     Write-Host ('::add-mask::' + $link)
 
     # Mask the VPS host/IP and every parsed secret field before any check runs.
-    $hostMatch = [regex]::Match($link, '^vless://(?<user>[^@]+)@(?<host>\[[^\]]+\]|[^:/?#]+)')
+    $hostMatch = [regex]::Match($link, '^beam2://(?<key>[^@]+)@(?<host>\[[^\]]+\]|[^:/?#]+)')
     $vpsHost = ''
     if ($hostMatch.Success) {
-        $vpsUser = $hostMatch.Groups['user'].Value
+        $vpsKey = $hostMatch.Groups['key'].Value
         $vpsHost = $hostMatch.Groups['host'].Value.Trim('[', ']')
-        if ($vpsUser -ne '') { Write-Host ("::add-mask::" + $vpsUser); $script:RedactList += $vpsUser }
+        if ($vpsKey -ne '') { Write-Host ("::add-mask::" + $vpsKey); $script:RedactList += $vpsKey }
     }
-    foreach ($pattern in @('(?<=pbk=)[^&#]+', '(?<=sid=)[^&#]+')) {
+    foreach ($pattern in @('(?<=pin=)[^&#]+')) {
         $m = [regex]::Match($link, $pattern)
         if ($m.Success) { Write-Host ("::add-mask::" + $m.Value); $script:RedactList += $m.Value }
     }

@@ -14,13 +14,6 @@ pub mod engine;
 pub mod jni_bridge;
 pub mod tun;
 
-/// `vless://` REALITY fixture for host tests. Not a working server.
-#[cfg(test)]
-pub(crate) const TEST_VLESS_URI: &str = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@\
-203.0.113.10:443?encryption=none&security=reality&sni=whatsapp.net&fp=chrome&\
-pbk=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo&sid=0123456789abcdef&type=tcp&\
-flow=xtls-rprx-vision#beam";
-
 /// `beam2://` fixture with a pin and non-443 port for host tests. Not a server.
 #[cfg(test)]
 pub(crate) const TEST_V2_URI: &str = "beam2://\

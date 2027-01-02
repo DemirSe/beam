@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(expect_err("STATUS ").code, "unknown_command");
         assert_eq!(expect_err("status").code, "unknown_command");
         assert_eq!(
-            expect_err("IMPORT_LINK vless://secret").code,
+            expect_err("IMPORT_LINK beam2://secret").code,
             "unknown_command"
         );
         assert_eq!(expect_err("UNKNOWN").code, "unknown_command");

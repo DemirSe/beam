@@ -608,7 +608,7 @@ class BeamVpnService : VpnService() {
                 Log.w(TAG, "dropped ${rawBypass.size - bypass.size} unsupported bypass CIDRs")
             }
             val configJson = VpnConfigBuilder.buildConfigJson(
-                vlessUri = profile.uri,
+                uri = profile.uri,
                 dohUrl = dohUrl,
                 rejectQuic = settings.rejectQuic,
                 serverIp = serverIp,
@@ -1264,8 +1264,8 @@ class BeamVpnService : VpnService() {
                     .onFailure { Log.w(TAG, "initial nativeSetBatterySaver failed", it) }
             }
         } else {
-            // Fail-safe: without SCREEN_OFF observations the engine must never
-            // speculatively warm on screen-off, so report non-interactive.
+            // Fail-safe: without SCREEN_OFF observations the engine must treat
+            // the device as non-interactive, so report non-interactive.
             runCatching { BeamNativeBridge.nativeSetInteractive(activeHandle, false) }
                 .onFailure { Log.w(TAG, "initial nativeSetInteractive failed", it) }
         }

@@ -13,7 +13,6 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -29,30 +28,8 @@ class NativeBridgeSmokeTest {
         get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
-    fun nativeParseVlessLinkAcceptsRealityLink() {
-        val json = BeamNativeBridge.nativeParseVlessLink(VALID_LINK)
-        assertNotNull("nativeParseVlessLink returned null", json)
-        val parsed = JSONObject(json!!)
-        assertTrue("parse failed: $json", parsed.optBoolean("ok"))
-        assertEquals("203.0.113.10", parsed.optString("server"))
-        assertEquals(443, parsed.optInt("port"))
-        assertEquals("whatsapp.net", parsed.optString("sni"))
-        // The bridge must never echo the UUID or the link itself.
-        assertFalse(json.contains(UUID))
-        assertFalse(json.contains("WlpaWlpa"))
-    }
-
-    @Test
     fun nativeRefreshStateReturnsDisconnectedForUnknownHandle() {
         assertEquals(VpnState.DISCONNECTED, BeamNativeBridge.nativeRefreshState(0L))
-    }
-
-    @Test
-    fun nativeParseVlessLinkRejectsInvalidLink() {
-        val json = BeamNativeBridge.nativeParseVlessLink("vless://$UUID@:443")
-        assertNotNull("nativeParseVlessLink returned null", json)
-        assertFalse(JSONObject(json!!).optBoolean("ok"))
-        assertFalse(json.contains(UUID))
     }
 
     @Test
@@ -60,11 +37,11 @@ class NativeBridgeSmokeTest {
         val store = EncryptedProfileStore(context)
         val previousActiveId = store.getActiveProfileId()
         val profile = VlessProfile(
-            id = "smoke-$UUID",
+            id = "smoke-$PROFILE_ID",
             name = "smoke",
             uri = VALID_LINK,
             serverHost = "203.0.113.10",
-            serverPort = 443,
+            serverPort = 8443,
             createdAtMs = 1_700_000_000_000,
         )
         try {
@@ -97,19 +74,6 @@ class NativeBridgeSmokeTest {
     }
 
     @Test
-    fun nativeParseVlessLinkRejectsEmptyAndOversizedHost() {
-        for (link in listOf(
-            "",
-            "vless://$UUID@" + "a".repeat(8192) + ":443",
-        )) {
-            val json = BeamNativeBridge.nativeParseVlessLink(link)
-            assertNotNull("nativeParseVlessLink returned null for a reject case", json)
-            assertFalse("parse must fail: $json", JSONObject(json!!).optBoolean("ok", true))
-            assertFalse("the bridge must not echo the UUID", json.contains(UUID))
-        }
-    }
-
-    @Test
     fun settingsStoreRoundTrips() {
         val store = SettingsStore(context)
         val previous = store.load()
@@ -128,11 +92,10 @@ class NativeBridgeSmokeTest {
     }
 
     private companion object {
-        private const val UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
+        private const val PROFILE_ID = "b831381d-6324-4d53-ad4f-8cda48b30811"
         private const val VALID_LINK =
-            "vless://$UUID@203.0.113.10:443?encryption=none&security=reality" +
-                "&sni=whatsapp.net&fp=chrome" +
-                "&pbk=WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo" +
-                "&sid=0123456789abcdef&type=tcp&flow=xtls-rprx-vision#beam"
+            "beam2://AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443" +
+                "?sni=whatsapp.net&name=smoke" +
+                "&pin=ERERERERERERERERERERERERERERERERERERERERERE"
     }
 }

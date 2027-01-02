@@ -332,7 +332,7 @@ class VpnServiceDecisionsTest {
             ),
         )
         // Same handle with DNS, route, or MTU-only churn keeps flows: common
-        // 5G <-> 4G changes must not RST every healthy TCP/XUDP flow.
+        // 5G <-> 4G changes must not RST every healthy TCP/UDP flow.
         assertFalse(VpnServiceDecisions.networkResetNeeded(7L, base, 7L, fp(dns = listOf(dns2))))
         assertFalse(
             VpnServiceDecisions.networkResetNeeded(

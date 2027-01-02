@@ -3,22 +3,21 @@
 //!
 //! Every exported function is a thin, panic-guarded wrapper: it converts JNI
 //! arguments, calls safe crate code, and maps failures to a Java
-//! `IllegalStateException` with a message that never contains a link, UUID, or
-//! key. No raw pointer arithmetic and no other `unsafe` lives here.
+//! `IllegalStateException` with a message that never contains a link or key. No raw pointer arithmetic and no other `unsafe` lives here.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use beam_core::client::SocketProtector;
+use beam_core::socket::SocketProtector;
 use beam_sys::{CachedProtect, LinuxTun};
 use jni::JNIEnv;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 
-use crate::config::{AndroidEngineConfig, parse_vless_link_json};
+use crate::config::AndroidEngineConfig;
 use crate::engine::{AndroidEngine, AndroidEngineStart, STATE_DISCONNECTED, StateCallback};
 
 /// Started engines by handle. `BTreeMap::new` is `const`, so the registry needs
@@ -45,9 +44,7 @@ const DETACHED_TUN_NAME: &str = "tun0";
 const IDLE_TELEMETRY_JSON: &str = "{\"active_tcp_flows\":0,\"active_udp_sessions\":0,\
 \"bytes_tx\":null,\"bytes_rx\":null,\"dial_failures\":0,\"drops\":0,\"last_rtt_ms\":null,\
 \"state\":0,\"consecutive_dial_failures\":0,\"tcp_limit_drops\":0,\
-\"dial_throttled_drops\":0,\"tun_tx_full_drops\":0,\"udp_drops\":0,\"pool_hits\":0,\
-\"pool_misses\":0,\"warm_attempted\":0,\"warm_spawned\":0,\"warm_consumed\":0,\
-\"warm_wasted\":0,\"pool_late_failures\":0}";
+\"dial_throttled_drops\":0,\"tun_tx_full_drops\":0,\"udp_drops\":0}";
 
 fn registry() -> std::sync::MutexGuard<'static, BTreeMap<i64, Arc<AndroidEngine>>> {
     ENGINES
@@ -334,8 +331,7 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeStop<'lo
 }
 
 /// Updates whether the screen is interactive (`ACTION_SCREEN_ON` /
-/// `ACTION_SCREEN_OFF`) so speculative pool pre-warming pauses while the screen
-/// is off without disturbing open push/notification connections.
+/// `ACTION_SCREEN_OFF`) without disturbing open push/notification connections.
 ///
 /// # Safety
 ///
@@ -359,8 +355,7 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeSetInter
     }
 }
 
-/// Updates whether battery-saver mode is active (`ACTION_POWER_SAVE_MODE_CHANGED`)
-/// so speculative pool pre-warming pauses without disturbing open connections.
+/// Updates whether battery-saver mode is active (`ACTION_POWER_SAVE_MODE_CHANGED`).
 ///
 /// # Safety
 ///
@@ -593,59 +588,10 @@ pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativePollTele
     }
 }
 
-/// Parses a `vless://` link and returns `{ok, name, server, port, sni}` or
-/// `{ok, error}`. No secret field of the link is echoed.
-///
-/// # Safety
-///
-/// The JVM calls this with a valid `JNIEnv`. The returned string is a new local
-/// reference and can be `null` when string allocation fails.
-// SAFETY: The JVM passes a valid `JNIEnv`; `uri` may be null and is
-// rejected as unreadable before use; the returned `jstring` is a new local
-// reference or null.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_beam_android_vpn_BeamNativeBridge_nativeParseVlessLink<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JObject<'local>,
-    uri: JString<'local>,
-) -> jstring {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // A null `uri` ref must never reach `get_string`; report it exactly
-        // like an unreadable link.
-        let unreadable =
-            || serde_json::json!({"ok": false, "error": "link is not readable"}).to_string();
-        let json = if uri.as_raw().is_null() {
-            unreadable()
-        } else {
-            match env.get_string(&uri) {
-                Ok(text) => {
-                    let uri: String = text.into();
-                    parse_vless_link_json(&uri)
-                }
-                Err(_) => {
-                    let _ = env.exception_clear();
-                    unreadable()
-                }
-            }
-        };
-        match env.new_string(json) {
-            Ok(text) => text.into_raw(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                std::ptr::null_mut()
-            }
-        }
-    }));
-    match outcome {
-        Ok(value) => value,
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TEST_VLESS_URI;
+    use crate::TEST_V2_URI;
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
@@ -656,7 +602,7 @@ mod tests {
         let engine = AndroidEngine::start(AndroidEngineStart {
             tun,
             config: AndroidEngineConfig {
-                vless_uri: TEST_VLESS_URI.to_owned(),
+                v2_uri: Some(TEST_V2_URI.to_owned()),
                 ..AndroidEngineConfig::default()
             },
             socket_protector: None,
@@ -668,9 +614,9 @@ mod tests {
 
     #[test]
     fn config_json_parses_within_the_size_bound() {
-        let raw = format!(r#"{{"vless_uri":"{TEST_VLESS_URI}"}}"#);
+        let raw = format!(r#"{{"v2_uri":"{TEST_V2_URI}"}}"#);
         let config = parse_config_json(&raw).expect("minimal config JSON");
-        assert_eq!(config.vless_uri, TEST_VLESS_URI);
+        assert_eq!(config.v2_uri.as_deref(), Some(TEST_V2_URI));
 
         let oversized = "x".repeat(MAX_CONFIG_JSON_BYTES + 1);
         assert_eq!(
@@ -688,7 +634,6 @@ mod tests {
     fn config_json_accepts_v2_uri() {
         let raw = format!(r#"{{"v2_uri":"{}"}}"#, crate::TEST_V2_URI);
         let config = parse_config_json(&raw).expect("v2 config JSON");
-        assert!(config.vless_uri.is_empty());
         assert_eq!(config.v2_uri.as_deref(), Some(crate::TEST_V2_URI));
     }
 
@@ -804,13 +749,6 @@ mod tests {
             "dial_throttled_drops",
             "tun_tx_full_drops",
             "udp_drops",
-            "pool_hits",
-            "pool_misses",
-            "warm_attempted",
-            "warm_spawned",
-            "warm_consumed",
-            "warm_wasted",
-            "pool_late_failures",
         ] {
             assert_eq!(idle[key], 0, "{key}");
         }

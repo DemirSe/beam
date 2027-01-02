@@ -163,7 +163,7 @@ mod imp {
     use std::sync::{Arc, LazyLock};
     use std::time::Duration;
 
-    use beam_core::client::SocketProtector;
+    use beam_core::socket::SocketProtector;
     use beam_sys::bind_socket_to_interface_v4;
     use beam_sys::bind_socket_to_interface_v6;
     use beam_sys::windows::iphelper::{

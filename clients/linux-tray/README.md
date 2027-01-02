@@ -11,8 +11,8 @@ native Rust `beam-client` service (`beamtun0`).
 GNOME (AppIndicator), KDE Plasma, XFCE, Cinnamon, MATE, LXQt, Sway/Waybar, and
 Hyprland.
 
-Current release: `2.0.0`. `beam-client` supports v1 `vless://` and Beam v2
-`beam2://` configs, full-cone UDP over v2, and the shared `12 MiB` receive /
+Current release: `2.0.0`. `beam-client` supports Beam v2 `beam2://` configs,
+full-cone UDP over v2, and the shared `12 MiB` receive /
 `1.5 MiB` send heavy-socket `SocketBudget`. CI: 6/6 workflows passed on the
 `2.0.0` version bump commit.
 

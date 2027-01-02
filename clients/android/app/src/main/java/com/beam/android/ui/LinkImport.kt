@@ -6,17 +6,15 @@ import java.nio.charset.CodingErrorAction
 import java.util.Base64
 
 /**
- * Pure, bounded validator for imported tunnel links (`vless://` or `beam2://`).
+ * Pure, bounded validator for imported `beam2://` links.
  *
- * `beam2://` validation mirrors `beam_core::v2::link` on the Kotlin side and
- * requires the certificate pin that the v2 transport needs, so imports fail
- * closed even without the native parser. Raw links contain secrets and must
- * never be logged or embedded in error text.
+ * Validation mirrors `beam_core::v2::link` on the Kotlin side and requires the
+ * certificate pin that the v2 transport needs. Raw links contain secrets and
+ * must never be logged or embedded in error text.
  */
 object LinkImport {
     const val MAX_LINK_LENGTH: Int = 4096
     const val MAX_BEAM2_LENGTH: Int = 1024
-    const val SCHEME_VLESS: String = "vless://"
     const val SCHEME_BEAM2: String = "beam2://"
     const val DEFAULT_BEAM2_SNI: String = "whatsapp.net"
 
@@ -29,11 +27,6 @@ object LinkImport {
     private const val MAX_BEAM2_TARGET_LENGTH = 255
     private const val MAX_DNS_LABEL_LENGTH = 63
 
-    enum class Kind {
-        VLESS,
-        BEAM2,
-    }
-
     /** Non-secret `beam2://` display metadata; never carries the shared key. */
     data class Beam2Info(
         val name: String,
@@ -44,7 +37,7 @@ object LinkImport {
     )
 
     sealed class Result {
-        data class Accepted(val kind: Kind, val uri: String) : Result()
+        data class Accepted(val uri: String) : Result()
         data class Rejected(val reason: String) : Result()
     }
 
@@ -69,13 +62,13 @@ object LinkImport {
         if (trimmed.any { it.isISOControl() || it.isWhitespace() }) {
             return Result.Rejected("Link contains invalid characters")
         }
-        return when {
-            trimmed.startsWith(SCHEME_VLESS) -> Result.Accepted(Kind.VLESS, trimmed)
-            trimmed.startsWith(SCHEME_BEAM2) -> when (val outcome = parseBeam2Checked(trimmed)) {
-                is Beam2Outcome.Ok -> Result.Accepted(Kind.BEAM2, trimmed)
+        return if (trimmed.startsWith(SCHEME_BEAM2)) {
+            when (val outcome = parseBeam2Checked(trimmed)) {
+                is Beam2Outcome.Ok -> Result.Accepted(trimmed)
                 is Beam2Outcome.Error -> Result.Rejected(outcome.reason)
             }
-            else -> Result.Rejected("Unsupported link scheme")
+        } else {
+            Result.Rejected("Unsupported link scheme")
         }
     }
 

@@ -286,6 +286,7 @@ class EncryptedProfileStore(context: Context) {
                 val id = o.optString("id")
                 val uri = o.optString("uri")
                 if (id.isBlank() || uri.isBlank()) continue
+                val kind = ProfileKind.fromStored(o.optString("kind"), uri) ?: continue
                 out += VlessProfile(
                     id = id,
                     name = o.optString("name"),
@@ -293,7 +294,7 @@ class EncryptedProfileStore(context: Context) {
                     serverHost = o.optString("server_host"),
                     serverPort = o.optInt("server_port", 443),
                     createdAtMs = o.optLong("created_at_ms"),
-                    kind = ProfileKind.fromStored(o.optString("kind"), uri),
+                    kind = kind,
                 )
             }
             return out

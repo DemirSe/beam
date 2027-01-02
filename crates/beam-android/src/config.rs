@@ -1,16 +1,15 @@
-//! JSON configuration DTO and `vless://` link preview for the Android client.
+//! JSON configuration DTO and `beam2://` link metadata for the Android client.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
-use beam_core::client::{
-    BeamClientConfig, ClientLinkError, ParsedClientLink, SocketProtector, parse_client_link,
-};
+use beam_core::socket::SocketProtector;
 use beam_core::v2::client::{DEFAULT_MAX_STREAMS_PER_LANE, V2ClientConfig, V2ClientError};
 use beam_sys::validate_ifname;
 use beam_tun::{
-    DnsConfig, DnsUpstream, RoutePolicy, TcpStackConfig, TunEngineConfig, TunTransport,
-    UdpBridgeConfig, V2EngineConfig,
+    DnsConfig, DnsUpstream, RoutePolicy, TcpStackConfig, TunEngineConfig, UdpBridgeConfig,
+    V2EngineConfig,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -22,18 +21,13 @@ pub const DEFAULT_MTU: usize = 8192;
 pub const MAX_MTU: usize = 9000;
 /// Lowest accepted interface MTU.
 pub const MIN_MTU: usize = 576;
-/// Mobile idle timeout for TCP relay writes and idle XUDP mux connections.
+/// Mobile idle timeout for TCP relay writes and idle UDP mux connections.
 /// Relay reads remain uncapped (`tcp_relay_idle_timeout: None`) for push sockets.
 pub const MOBILE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Mobile upstream `TCP_USER_TIMEOUT`: bound a dead upstream socket at 60 s,
 /// matching the mobile relay write idle so active uploads get the same budget
 /// instead of the desktop 30 s default.
 pub const MOBILE_UPSTREAM_TCP_USER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Mobile upstream `TCP_NOTSENT_LOWAT`: keep the kernel's unsent queue shallow
-/// (256 KiB) so a lossy uplink cannot build a megabyte-scale backlog of stale
-/// upload bytes. Only unsent bytes are bounded; in-flight/retransmit data and
-/// `SO_SNDBUF` autotuning stay untouched.
-pub const MOBILE_TCP_NOTSENT_LOWAT: u32 = 256 * 1024;
 /// Mobile DNS LRU cache cap (half of desktop's 1024; ~200 KiB worst-case RSS).
 pub const MOBILE_DNS_CACHE_SIZE: usize = 512;
 /// Longest accepted comma-separated server-IP list. Sixteen IPv6
@@ -54,20 +48,17 @@ const V2_CONTROL_STREAM_RESERVE: usize = 32;
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AndroidEngineConfig {
-    /// `vless://` REALITY share link of the server.
-    pub vless_uri: String,
-    /// Optional `beam2://` link. Mutually exclusive with `vless_uri`; when set,
-    /// the engine runs the Beam v2 transport and requires a certificate pin.
+    /// Required `beam2://` link. The engine runs the Beam v2 transport and
+    /// requires a certificate pin.
     #[serde(default)]
     pub v2_uri: Option<String>,
     /// Literal server IPs used instead of resolving the link host.
     ///
-    /// A `vless://` link with a hostname would resolve through the platform
-    /// resolver after the TUN owns the default route, so that profile must
-    /// pass this field. A comma-separated list (`2001:db8::1,203.0.113.7`,
-    /// the wire format of the JNI network-change notify) carries every
-    /// pre-resolved Happy Eyeballs candidate; duplicates collapse and the
-    /// list is capped at 16.
+    /// A hostname would resolve through the platform resolver after the TUN
+    /// owns the default route, so such profiles can pass this field. A
+    /// comma-separated list (`2001:db8::1,203.0.113.7`, the wire format of the
+    /// JNI network-change notify) carries every pre-resolved Happy Eyeballs
+    /// candidate; duplicates collapse and the list is capped at 16.
     #[serde(default)]
     pub server_ip: Option<String>,
     /// TUN interface MTU.
@@ -107,7 +98,6 @@ pub struct AndroidEngineConfig {
 impl Default for AndroidEngineConfig {
     fn default() -> Self {
         Self {
-            vless_uri: String::new(),
             v2_uri: None,
             server_ip: None,
             mtu: DEFAULT_MTU,
@@ -130,7 +120,6 @@ impl std::fmt::Debug for AndroidEngineConfig {
             if value.is_empty() { "" } else { "<redacted>" }
         }
         f.debug_struct("AndroidEngineConfig")
-            .field("vless_uri", &redact(&self.vless_uri))
             .field("v2_uri", &self.v2_uri.as_deref().map(redact))
             .field("server_ip", &self.server_ip)
             .field("mtu", &self.mtu)
@@ -150,16 +139,13 @@ impl std::fmt::Debug for AndroidEngineConfig {
 pub struct AndroidEngineParts {
     /// `beam-tun` engine configuration.
     pub config: TunEngineConfig,
-    /// Explicit v1 or v2 transport selected from the configured link.
-    pub transport: TunTransport,
+    /// Shared Beam v2 transport handle used for candidate updates.
+    pub transport: Arc<V2EngineConfig>,
 }
 
 /// Reasons a configuration or link is rejected before the engine starts.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// The `vless://` link is malformed.
-    #[error("vless link rejected: {0}")]
-    Link(#[from] ClientLinkError),
     /// The `beam2://` link is malformed.
     #[error("v2 link rejected: {0}")]
     V2Link(#[from] beam_core::v2::link::LinkError),
@@ -233,9 +219,8 @@ impl AndroidEngineConfig {
 
     /// Builds the `beam-tun` engine configuration.
     ///
-    /// The protector reaches the selected transport: `BeamClientConfig` for v1
-    /// and `V2EngineConfig` for v2. An unprotected upstream socket would loop
-    /// back into the TUN interface.
+    /// The socket protector reaches the v2 transport. An unprotected upstream
+    /// socket would loop back into the TUN interface.
     pub fn build_engine_config(
         &self,
         socket_protector: Option<SocketProtector>,
@@ -245,54 +230,48 @@ impl AndroidEngineConfig {
             .map(|parts| parts.config)
     }
 
-    /// Builds the `beam-tun` engine configuration and explicit transport.
+    /// Builds the `beam-tun` engine configuration and shared v2 transport.
     ///
-    /// Exactly one of `vless_uri` or `v2_uri` must be set. v1 behavior is
-    /// unchanged; v2 requires a certificate pin.
+    /// `v2_uri` is required and must carry a certificate pin.
     pub fn build_engine_parts(
         &self,
         socket_protector: Option<SocketProtector>,
         network_reset: Option<watch::Receiver<u64>>,
     ) -> Result<AndroidEngineParts, ConfigError> {
         self.validate()?;
-        let has_vless = !self.vless_uri.is_empty();
-        let v2_uri = self.v2_uri.as_deref().filter(|uri| !uri.is_empty());
-        let (client, transport, dns) = match (has_vless, v2_uri) {
-            (true, None) => self.build_v1_transport(socket_protector)?,
-            (false, Some(uri)) => self.build_v2_transport(uri, socket_protector)?,
-            (true, Some(_)) => {
-                return Err(ConfigError::Invalid(
-                    "vless_uri and v2_uri are mutually exclusive".to_owned(),
-                ));
-            }
-            (false, None) => {
-                return Err(ConfigError::Invalid(
-                    "exactly one of vless_uri or v2_uri is required".to_owned(),
-                ));
-            }
-        };
-
-        let is_v2 = transport.is_v2();
-        let mut tcp_stack = self.tcp_stack_config();
-        if is_v2 {
-            // Each v2 lane tracks at most DEFAULT_MAX_STREAMS_PER_LANE streams.
-            tcp_stack.max_connections = tcp_stack.max_connections.min(DEFAULT_MAX_STREAMS_PER_LANE);
+        let uri = self
+            .v2_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+            .ok_or_else(|| ConfigError::Invalid("v2_uri is required".to_owned()))?;
+        let link = beam_core::v2::link::parse(uri)?;
+        if link.pin.is_none() {
+            return Err(ConfigError::V2Client(V2ClientError::MissingPin));
         }
+        let server_candidates = self.server_candidates_for(&link.host, link.port)?;
+        if server_candidates.is_empty() {
+            return Err(ConfigError::Unresolved);
+        }
+        let mut v2_client = V2ClientConfig::from_link(&link).map_err(ConfigError::V2Client)?;
+        apply_mobile_v2_client_policy(&mut v2_client, socket_protector);
+        let transport = Arc::new(V2EngineConfig::new(v2_client, server_candidates));
+
+        let mut tcp_stack = self.tcp_stack_config();
+        // Each v2 lane tracks at most DEFAULT_MAX_STREAMS_PER_LANE streams.
+        tcp_stack.max_connections = tcp_stack.max_connections.min(DEFAULT_MAX_STREAMS_PER_LANE);
         // A 64-flow low-RAM phone must not carry the full UDP budget; the
         // high-RAM tier keeps it, and v2 reserves 32 Control-lane slots for
         // DoH and interactive streams.
         let mut udp = UdpBridgeConfig::mobile();
-        udp.max_sessions = if is_v2 {
-            tcp_stack.max_connections.clamp(
-                64,
-                DEFAULT_MAX_STREAMS_PER_LANE.saturating_sub(V2_CONTROL_STREAM_RESERVE),
-            )
-        } else {
-            tcp_stack.max_connections.clamp(64, 128)
-        };
-        let exclude_ips = transport.server_candidate_ips(&client);
+        udp.max_sessions = tcp_stack.max_connections.clamp(
+            64,
+            DEFAULT_MAX_STREAMS_PER_LANE.saturating_sub(V2_CONTROL_STREAM_RESERVE),
+        );
+        let exclude_ips = transport.server_candidate_ips();
+        let dns = self.dns_config()?;
         let config = TunEngineConfig {
-            client,
+            transport: Arc::clone(&transport),
             route: RoutePolicy {
                 reject_quic: self.reject_quic,
                 drop_private_destinations: true,
@@ -308,50 +287,6 @@ impl AndroidEngineConfig {
             network_reset,
         };
         Ok(AndroidEngineParts { config, transport })
-    }
-
-    fn build_v1_transport(
-        &self,
-        socket_protector: Option<SocketProtector>,
-    ) -> Result<(BeamClientConfig, TunTransport, Option<DnsConfig>), ConfigError> {
-        let parsed = parse_client_link(&self.vless_uri)?;
-        // A literal override skips `to_socket_addrs`, which would deadlock once
-        // the TUN interface owns the default route.
-        let server_candidates = self.server_candidates_for(&parsed.host, parsed.port)?;
-        let Some((&server_addr, extra_candidates)) = server_candidates.split_first() else {
-            return Err(ConfigError::Unresolved);
-        };
-        let mut client = parsed
-            .into_beam_client_config_with_candidates(server_addr, extra_candidates.to_vec())
-            .map_err(|_| ConfigError::Invalid("REALITY parameters rejected".to_owned()))?;
-        apply_mobile_client_policy(&mut client, socket_protector);
-        let dns = self.dns_config()?;
-        Ok((client, TunTransport::V1, dns))
-    }
-
-    fn build_v2_transport(
-        &self,
-        uri: &str,
-        socket_protector: Option<SocketProtector>,
-    ) -> Result<(BeamClientConfig, TunTransport, Option<DnsConfig>), ConfigError> {
-        let link = beam_core::v2::link::parse(uri)?;
-        if link.pin.is_none() {
-            return Err(ConfigError::V2Client(V2ClientError::MissingPin));
-        }
-        let server_candidates = self.server_candidates_for(&link.host, link.port)?;
-        let Some((&server_addr, _)) = server_candidates.split_first() else {
-            return Err(ConfigError::Unresolved);
-        };
-        let mut v2_client = V2ClientConfig::from_link(&link).map_err(ConfigError::V2Client)?;
-        apply_mobile_v2_client_policy(&mut v2_client, socket_protector.clone());
-        let transport = TunTransport::v2(V2EngineConfig::new(
-            v2_client,
-            server_candidates.iter().copied(),
-        ));
-        let mut client = placeholder_v1_client(server_addr)?;
-        apply_mobile_client_policy(&mut client, socket_protector);
-        let dns = self.dns_config()?;
-        Ok((client, transport, dns))
     }
 
     fn server_candidates_for(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ConfigError> {
@@ -391,43 +326,6 @@ fn apply_mobile_v2_client_policy(
     client.socket_protector = socket_protector;
     client.io_timeout = MOBILE_IDLE_TIMEOUT;
     client.upstream_tcp_user_timeout = MOBILE_UPSTREAM_TCP_USER_TIMEOUT;
-}
-
-/// Applies the mobile TCP policy to the v1 client config shell.
-fn apply_mobile_client_policy(
-    client: &mut BeamClientConfig,
-    socket_protector: Option<SocketProtector>,
-) {
-    client.socket_protector = socket_protector;
-    // Disable kernel TCP keepalive on mobile: periodic 30 s probes across
-    // idle background sockets keep the cellular modem in high-power RRC
-    // active state and wake the AP during Android Doze. `TCP_USER_TIMEOUT`
-    // still bounds dead sockets on active writes, and `NetworkMonitor`
-    // resets flows on network switches.
-    client.keepalive_idle = None;
-    client.keepalive_interval = None;
-    client.keepalive_count = None;
-    // Bound stalled TCP relay writes and idle XUDP muxes to 60 s instead of
-    // the desktop 300 s default while keeping relay reads uncapped for push.
-    client.idle_timeout = MOBILE_IDLE_TIMEOUT;
-    // Mobile upstream socket policy: 60 s user timeout, a shallow 256 KiB
-    // unsent queue for lossy cellular uplinks, and no pacing ceiling
-    // (gated off until A/B shows it does not throttle clean links).
-    // Desktop keeps the 30 s timeout, no lowat, and no pacing cap.
-    client.upstream_tcp_user_timeout = MOBILE_UPSTREAM_TCP_USER_TIMEOUT;
-    client.upstream_tcp_notsent_lowat = Some(MOBILE_TCP_NOTSENT_LOWAT);
-    client.upstream_tcp_max_pacing_rate_bps = None;
-}
-
-/// Builds an inert v1 client for the v2 `TunEngineConfig` shell.
-///
-/// The v2 transport never dials this client; it only satisfies the type so the
-/// shared engine fields stay identical to the v1 mobile profile.
-fn placeholder_v1_client(server_addr: SocketAddr) -> Result<BeamClientConfig, ConfigError> {
-    let reality =
-        beam_core::reality::RealityClientConfig::new([1_u8; 32], "00", beam_core::v2::DEFAULT_SNI)
-            .map_err(|_| ConfigError::Invalid("v2 engine placeholder rejected".to_owned()))?;
-    Ok(BeamClientConfig::new(server_addr, reality, [0_u8; 16]))
 }
 
 /// Parses the pre-resolved `server_ip` override: one IP or a comma-separated
@@ -529,36 +427,6 @@ fn resolve_servers(
     Ok(ordered)
 }
 
-/// Serializes the non-secret fields of a `vless://` link for the profile UI.
-///
-/// The UUID, REALITY public key, short id, and the link itself never appear in
-/// the output.
-pub fn parse_vless_link_json(uri: &str) -> String {
-    // No local length bound: `parse_client_link` rejects anything over
-    // its own cap before parsing, with static error text that never
-    // echoes the link (see the oversized-link test below).
-    match parse_client_link(uri) {
-        Ok(parsed) => {
-            let ParsedClientLink {
-                host,
-                port,
-                server_name,
-                label,
-                ..
-            } = parsed;
-            serde_json::json!({
-                "ok": true,
-                "name": label.unwrap_or_else(|| host.clone()),
-                "server": host,
-                "port": port,
-                "sni": server_name,
-            })
-            .to_string()
-        }
-        Err(error) => serde_json::json!({"ok": false, "error": error.to_string()}).to_string(),
-    }
-}
-
 /// Non-secret metadata extracted from a `beam2://` link.
 ///
 /// Deliberately omits the shared identity key so previews and profile UI code
@@ -616,7 +484,8 @@ pub fn parse_beam2_link_json(link: &str) -> String {
 #[cfg(test)]
 fn shared_protector(config: &TunEngineConfig, protector: &SocketProtector) -> bool {
     config
-        .client
+        .transport
+        .client()
         .socket_protector
         .as_ref()
         .is_some_and(|hook| std::sync::Arc::ptr_eq(hook, protector))
@@ -625,13 +494,11 @@ fn shared_protector(config: &TunEngineConfig, protector: &SocketProtector) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TEST_VLESS_URI;
     use std::net::Ipv6Addr;
-    use std::sync::Arc;
 
     fn mobile_config() -> AndroidEngineConfig {
         AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             doh_url: "https://dns.example/dns-query".to_owned(),
             ..AndroidEngineConfig::default()
         }
@@ -655,12 +522,14 @@ mod tests {
     #[test]
     fn json_omitting_fields_takes_mobile_defaults() {
         let cfg: AndroidEngineConfig = serde_json::from_str(&format!(
-            r#"{{"vless_uri":"{TEST_VLESS_URI}","tun_name":"beam0"}}"#
+            r#"{{"v2_uri":"{}","tun_name":"beam0"}}"#,
+            crate::TEST_V2_URI
         ))
         .expect("minimal config JSON");
         assert_eq!(cfg.tun_name, "beam0");
         assert_eq!(cfg.mtu, DEFAULT_MTU);
         assert!(cfg.reject_quic);
+        assert_eq!(cfg.v2_uri.as_deref(), Some(crate::TEST_V2_URI));
     }
 
     #[test]
@@ -673,24 +542,20 @@ mod tests {
             .expect("engine config");
 
         assert!(shared_protector(&engine, &protector));
-        assert!(engine.client.keepalive_idle.is_none());
-        assert!(engine.client.keepalive_interval.is_none());
-        assert!(engine.client.keepalive_count.is_none());
-        assert_eq!(engine.client.idle_timeout, MOBILE_IDLE_TIMEOUT);
+        let client = engine.transport.client();
+        assert_eq!(client.io_timeout, MOBILE_IDLE_TIMEOUT);
         assert_eq!(
-            engine.client.upstream_tcp_user_timeout,
-            Duration::from_secs(60)
+            client.upstream_tcp_user_timeout,
+            MOBILE_UPSTREAM_TCP_USER_TIMEOUT
         );
-        assert_eq!(engine.client.upstream_tcp_notsent_lowat, Some(256 * 1024));
-        assert_eq!(engine.client.upstream_tcp_max_pacing_rate_bps, None);
         assert_eq!(
-            engine.client.server_addr,
-            "203.0.113.10:443".parse().unwrap()
+            engine.transport.server_candidates(),
+            vec![SocketAddr::new(IpAddr::from([203, 0, 113, 10]), 8443)]
         );
         assert_eq!(engine.max_tcp_connections, 128);
         assert!(engine.tcp_relay_idle_timeout.is_none());
-        assert_eq!(engine.udp.max_sessions, 128);
-        assert_eq!(engine.udp.max_shards, beam_tun::MOBILE_XUDP_SHARDS);
+        assert_eq!(engine.udp.max_sessions, 96);
+        assert_eq!(engine.udp.max_shards, UdpBridgeConfig::mobile().max_shards);
         assert!(engine.route.reject_quic);
         assert!(engine.route.intercept_dns);
         assert!(
@@ -708,16 +573,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_link_field_is_rejected() {
+        let legacy_key = ["vle", "ss_uri"].concat();
+        let json = format!(r#"{{"{legacy_key}":"https://example.invalid"}}"#);
+        assert!(
+            serde_json::from_str::<AndroidEngineConfig>(&json).is_err(),
+            "legacy link field must fail closed"
+        );
+    }
+
+    #[test]
     fn removed_json_keys_are_rejected() {
-        // Removed key names are built from fragments so this source file
-        // stays free of the removed spellings.
         let cases: Vec<(String, &str)> = vec![
             (["ipv4", "_only"].concat(), "true"),
             (["reject", "_ipv6"].concat(), "true"),
             (["by", "pass_cidrs"].concat(), "[]"),
         ];
         for (key, value) in cases {
-            let json = format!(r#"{{"vless_uri":"{TEST_VLESS_URI}","{key}":{value}}}"#);
+            let json = format!(r#"{{"v2_uri":"{}","{key}":{value}}}"#, crate::TEST_V2_URI);
             assert!(
                 serde_json::from_str::<AndroidEngineConfig>(&json).is_err(),
                 "removed key {key} must fail closed"
@@ -731,12 +604,9 @@ mod tests {
         let dns = cfg.dns_config().expect("dns config").expect("dns enabled");
         assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
 
-        // No interceptor without a DoH URL, so there is no peer either.
         let absent = AndroidEngineConfig::default();
         assert!(absent.dns_config().expect("dns config").is_none());
 
-        // A malformed peer with DoH enabled is a hard error, not a silently
-        // peer-less interceptor.
         for bad_peer in ["not-an-ip", "::1", ""] {
             let invalid = AndroidEngineConfig {
                 tun_dns_ipv4: bad_peer.to_owned(),
@@ -751,7 +621,6 @@ mod tests {
             }
         }
 
-        // Surrounding whitespace is tolerated, as in `validate()`.
         let padded = AndroidEngineConfig {
             tun_dns_ipv4: " 198.19.0.2 ".to_owned(),
             ..mobile_config()
@@ -766,27 +635,26 @@ mod tests {
     #[test]
     fn empty_doh_url_disables_the_dns_interceptor() {
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
         assert!(engine.dns.is_none());
         assert!(!engine.route.intercept_dns);
-        assert!(engine.client.socket_protector.is_none());
+        assert!(engine.transport.client().socket_protector.is_none());
     }
 
     #[test]
     fn server_ip_skips_hostname_resolution() {
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
             server_ip: Some("203.0.113.10".to_owned()),
             ..AndroidEngineConfig::default()
         };
-        // `server.invalid` cannot resolve, so this only passes without a lookup.
         let engine = cfg.build_engine_config(None, None).expect("engine config");
         assert_eq!(
-            engine.client.server_addr,
-            "203.0.113.10:443".parse().unwrap()
+            engine.transport.server_candidates()[0],
+            "203.0.113.10:8443".parse().unwrap()
         );
         assert!(
             engine
@@ -811,7 +679,6 @@ mod tests {
         );
         assert!(hostname.iter().all(|addr| addr.port() == 8443));
         assert!(hostname.iter().any(|addr| addr.ip().is_loopback()));
-        // IPv4-only profiles keep only IPv4 when any IPv4 answer exists.
         let v4_only = resolve_servers("localhost", 8443, true).expect("localhost v4");
         assert!(!v4_only.is_empty());
         if hostname.iter().any(|addr| addr.is_ipv4()) {
@@ -822,14 +689,20 @@ mod tests {
     #[test]
     fn hostname_profile_excludes_every_candidate_ip_from_the_tun() {
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "localhost"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "localhost")),
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
-        let candidates = engine.client.resolved_server_addrs();
+        let candidates = engine.transport.server_candidates();
         assert!(!candidates.is_empty(), "localhost must resolve");
-        assert_eq!(engine.client.server_addr, candidates[0]);
-        assert_eq!(engine.client.server_addrs, candidates[1..]);
+        assert_eq!(
+            engine.transport.server_candidate_ips().len(),
+            candidates
+                .iter()
+                .map(|a| a.ip())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
         for addr in &candidates {
             assert!(
                 engine.route.exclude_ips.contains(addr.ip()),
@@ -842,36 +715,30 @@ mod tests {
     #[test]
     fn server_ip_is_trimmed_before_parsing() {
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
             server_ip: Some(" 203.0.113.10 ".to_owned()),
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
         assert_eq!(
-            engine.client.server_addr,
-            "203.0.113.10:443".parse().unwrap()
+            engine.transport.server_candidates()[0],
+            "203.0.113.10:8443".parse().unwrap()
         );
     }
 
     #[test]
     fn server_ip_list_yields_every_candidate_and_excludes_them_all() {
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
             server_ip: Some("203.0.113.10, 2001:db8::1".to_owned()),
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
-        let candidates = engine.client.resolved_server_addrs();
-        assert_eq!(
-            candidates,
-            vec![
-                SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443)),
-                SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)),
-            ]
-        );
-        // The first candidate is the primary; the rest ride in `server_addrs`.
-        assert_eq!(engine.client.server_addr, candidates[0]);
-        assert_eq!(engine.client.server_addrs, candidates[1..]);
+        let expected = vec![
+            SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 8443)),
+            SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 8443)),
+        ];
+        assert_eq!(engine.transport.server_candidates(), expected);
         assert!(
             engine
                 .route
@@ -888,33 +755,30 @@ mod tests {
 
     #[test]
     fn server_ip_list_dedups_and_caps_after_dedup() {
-        // Duplicates collapse before the cap, so a repeated first entry
-        // cannot starve later distinct candidates.
         let mut parts: Vec<String> = vec!["203.0.113.10".to_owned(); 16];
         parts.push("198.51.100.20".to_owned());
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
             server_ip: Some(parts.join(",")),
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
         assert_eq!(
-            engine.client.resolved_server_addrs(),
+            engine.transport.server_candidates(),
             vec![
-                SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443)),
-                SocketAddr::from((Ipv4Addr::new(198, 51, 100, 20), 443)),
+                SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 8443)),
+                SocketAddr::from((Ipv4Addr::new(198, 51, 100, 20), 8443)),
             ]
         );
 
-        // More than 16 unique inputs truncate to 16 unique candidates.
         let many: Vec<String> = (1..=20).map(|n| format!("203.0.113.{n}")).collect();
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
             server_ip: Some(many.join(",")),
             ..AndroidEngineConfig::default()
         };
         let engine = cfg.build_engine_config(None, None).expect("engine config");
-        let candidates = engine.client.resolved_server_addrs();
+        let candidates = engine.transport.server_candidates();
         assert_eq!(candidates.len(), 16);
         assert_eq!(
             candidates[0].ip(),
@@ -935,7 +799,7 @@ mod tests {
             "203.0.113.10,,2001:db8::1",
         ] {
             let cfg = AndroidEngineConfig {
-                vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+                v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
                 server_ip: Some(bad.to_owned()),
                 ..AndroidEngineConfig::default()
             };
@@ -952,7 +816,7 @@ mod tests {
     #[test]
     fn rejects_invalid_server_ip_without_echoing_it() {
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             server_ip: Some("203.0.113.999".to_owned()),
             ..AndroidEngineConfig::default()
         };
@@ -1001,12 +865,9 @@ mod tests {
                 log_level: "verbose!".to_owned(),
                 ..AndroidEngineConfig::default()
             },
+            AndroidEngineConfig::default(),
             AndroidEngineConfig {
-                vless_uri: "vless://".to_owned(),
-                ..AndroidEngineConfig::default()
-            },
-            AndroidEngineConfig {
-                vless_uri: TEST_VLESS_URI.to_owned(),
+                v2_uri: Some(crate::TEST_V2_URI.to_owned()),
                 doh_url: "ftp://dns.example".to_owned(),
                 ..AndroidEngineConfig::default()
             },
@@ -1020,42 +881,14 @@ mod tests {
     }
 
     #[test]
-    fn link_preview_reports_only_non_secret_fields() {
-        let json = parse_vless_link_json(TEST_VLESS_URI);
-        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["name"], "beam");
-        assert_eq!(value["server"], "203.0.113.10");
-        assert_eq!(value["port"], 443);
-        assert_eq!(value["sni"], "whatsapp.net");
-        assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
-        assert!(!json.contains("WlpaWlpa"));
-        assert!(!json.contains("vless://"));
-    }
-
-    #[test]
-    fn link_preview_rejects_an_oversized_link_without_echoing_it() {
-        // Past the inner parser's 2048-byte cap the link is rejected
-        // before parsing; the UUID must not echo into the preview JSON.
-        let oversized = format!("{}-{}", TEST_VLESS_URI, "A".repeat(4096));
-        assert!(oversized.len() > 2048);
-        let json = parse_vless_link_json(&oversized);
-        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
-        assert_eq!(value["ok"], false);
-        assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
-    }
-
-    #[test]
     fn oversized_server_ip_list_is_rejected_without_echoing_it() {
-        // Every entry is a valid address, so only the length bound can
-        // reject this list (dedup alone would cap it to 16 candidates).
         let many: Vec<String> = (0..400u32)
             .map(|n| format!("203.0.{}.{}", n % 256, n / 256))
             .collect();
         let joined = many.join(",");
         assert!(joined.len() > super::MAX_SERVER_IP_LIST_BYTES);
         let cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.replace("203.0.113.10", "server.invalid"),
+            v2_uri: Some(crate::TEST_V2_URI.replace("203.0.113.10", "server.invalid")),
             server_ip: Some(joined),
             ..AndroidEngineConfig::default()
         };
@@ -1065,15 +898,6 @@ mod tests {
             }
             other => panic!("oversized server_ip list must be rejected: {other:?}"),
         }
-    }
-
-    #[test]
-    fn link_preview_reports_rejection_without_the_link() {
-        let json = parse_vless_link_json("vless://b831381d-6324-4d53-ad4f-8cda48b30811@:443");
-        let value: serde_json::Value = serde_json::from_str(&json).expect("json");
-        assert_eq!(value["ok"], false);
-        assert!(value["error"].as_str().is_some_and(|text| !text.is_empty()));
-        assert!(!json.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
     }
 
     const TEST_BEAM2_KEY: &str = "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw";
@@ -1129,9 +953,10 @@ mod tests {
     #[test]
     fn beam2_metadata_rejects_invalid_links_without_echoing_key() {
         let weak_key = "A".repeat(43);
+        let legacy = format!("{}://example", ["vle", "ss"].concat());
         let bad_links = [
             "not-a-beam2-link".to_owned(),
-            "vless://example".to_owned(),
+            legacy,
             format!("beam2://{TEST_BEAM2_KEY}@beam.example.com:0"),
             format!("beam2://{TEST_BEAM2_KEY}@beam.example.com:443?sni=bad_host"),
             format!("beam2://{weak_key}@beam.example.com:443"),
@@ -1154,9 +979,8 @@ mod tests {
 
     #[test]
     fn udp_sessions_scale_with_the_tcp_flow_cap() {
-        // The low-RAM 64-flow tier must not allocate the full UDP budget.
         let low_ram = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             max_tcp_connections: Some(64),
             ..AndroidEngineConfig::default()
         };
@@ -1166,17 +990,16 @@ mod tests {
         assert_eq!(engine.max_tcp_connections, 64);
         assert_eq!(engine.udp.max_sessions, 64);
 
-        // The high-RAM tier keeps the mobile budget without growing past it.
         let high_ram = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             max_tcp_connections: Some(256),
             ..AndroidEngineConfig::default()
         };
         let engine = high_ram
             .build_engine_config(None, None)
             .expect("engine config");
-        assert_eq!(engine.max_tcp_connections, 256);
-        assert_eq!(engine.udp.max_sessions, 128);
+        assert_eq!(engine.max_tcp_connections, 128);
+        assert_eq!(engine.udp.max_sessions, 96);
     }
 
     fn v2_config() -> AndroidEngineConfig {
@@ -1192,16 +1015,14 @@ mod tests {
         let parts = v2_config()
             .build_engine_parts(Some(Arc::clone(&protector)), None)
             .expect("v2 parts");
-        let TunTransport::V2(v2) = &parts.transport else {
-            panic!("v2_uri must select the v2 transport");
-        };
+        assert!(Arc::ptr_eq(&parts.transport, &parts.config.transport));
+        let v2 = &parts.transport;
         let expected = SocketAddr::new(IpAddr::from([203, 0, 113, 10]), 8443);
         assert_eq!(v2.server_candidates(), vec![expected]);
         assert_eq!(
             v2.server_candidate_ips(),
             vec![IpAddr::from([203, 0, 113, 10])]
         );
-        assert_eq!(v2.server_candidates()[0].port(), 8443);
         assert!(
             v2.client()
                 .socket_protector
@@ -1227,10 +1048,7 @@ mod tests {
         let parts = v2_config()
             .build_engine_parts(Some(Arc::clone(&protector)), None)
             .expect("v2 parts");
-        let TunTransport::V2(v2) = &parts.transport else {
-            panic!("v2_uri must select the v2 transport");
-        };
-        let v2_client = v2.client();
+        let v2_client = parts.transport.client();
         assert_eq!(v2_client.io_timeout, MOBILE_IDLE_TIMEOUT);
         assert_eq!(
             v2_client.upstream_tcp_user_timeout,
@@ -1242,68 +1060,36 @@ mod tests {
                 .as_ref()
                 .is_some_and(|hook| Arc::ptr_eq(hook, &protector))
         );
-        assert_eq!(parts.config.client.idle_timeout, MOBILE_IDLE_TIMEOUT);
-        assert_eq!(
-            parts.config.client.upstream_tcp_user_timeout,
-            MOBILE_UPSTREAM_TCP_USER_TIMEOUT
-        );
-        assert!(
-            parts
-                .config
-                .client
-                .socket_protector
-                .as_ref()
-                .is_some_and(|hook| Arc::ptr_eq(hook, &protector))
-        );
+        assert!(shared_protector(&parts.config, &protector));
     }
 
     #[test]
-    fn v2_stream_caps_clamp_high_ram_budget_while_v1_keeps_it() {
-        let high_ram_v2 = AndroidEngineConfig {
+    fn v2_stream_caps_clamp_high_ram_budget() {
+        let high_ram = AndroidEngineConfig {
             v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             max_tcp_connections: Some(256),
             ..AndroidEngineConfig::default()
         };
-        let parts = high_ram_v2
-            .build_engine_parts(None, None)
-            .expect("v2 parts");
-        assert!(parts.transport.is_v2());
+        let parts = high_ram.build_engine_parts(None, None).expect("v2 parts");
         assert_eq!(parts.config.max_tcp_connections, 128);
         assert_eq!(parts.config.udp.max_sessions, 96);
-
-        let high_ram_v1 = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
-            max_tcp_connections: Some(256),
-            ..AndroidEngineConfig::default()
-        };
-        let parts = high_ram_v1
-            .build_engine_parts(None, None)
-            .expect("v1 parts");
-        assert!(!parts.transport.is_v2());
-        assert_eq!(parts.config.max_tcp_connections, 256);
-        assert_eq!(parts.config.udp.max_sessions, 128);
     }
 
     #[test]
-    fn v2_uri_and_vless_uri_are_mutually_exclusive() {
-        let neither = AndroidEngineConfig::default();
-        let both = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
-            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
-            ..AndroidEngineConfig::default()
-        };
-        for (cfg, expected) in [
-            (&neither, "exactly one of vless_uri or v2_uri is required"),
-            (&both, "vless_uri and v2_uri are mutually exclusive"),
+    fn missing_or_empty_v2_uri_is_rejected() {
+        for cfg in [
+            AndroidEngineConfig::default(),
+            AndroidEngineConfig {
+                v2_uri: Some("   ".to_owned()),
+                ..AndroidEngineConfig::default()
+            },
         ] {
             match cfg.build_engine_config(None, None) {
                 Err(ConfigError::Invalid(message)) => {
-                    assert_eq!(message, expected);
-                    assert!(!message.contains("beam2://"));
-                    assert!(!message.contains("vless://"));
+                    assert_eq!(message, "v2_uri is required");
                 }
                 Err(other) => panic!("unexpected error: {other}"),
-                Ok(_) => panic!("link selection must be rejected"),
+                Ok(_) => panic!("missing v2_uri must be rejected"),
             }
         }
     }
@@ -1337,7 +1123,6 @@ mod tests {
             ..v2_config()
         };
         let parts = cfg.build_engine_parts(None, None).expect("v2 DoH parts");
-        assert!(matches!(parts.transport, TunTransport::V2(_)));
         assert!(parts.config.route.intercept_dns);
         let dns = parts.config.dns.as_ref().expect("dns interceptor");
         assert_eq!(dns.tun_dns_peer, Some(Ipv4Addr::new(198, 19, 0, 2)));
@@ -1371,9 +1156,7 @@ mod tests {
             ..AndroidEngineConfig::default()
         };
         let parts = cfg.build_engine_parts(None, None).expect("v2 parts");
-        let TunTransport::V2(v2) = &parts.transport else {
-            panic!("v2_uri must select the v2 transport");
-        };
+        let v2 = &parts.transport;
         let expected = vec![
             SocketAddr::new(IpAddr::from([203, 0, 113, 10]), 8443),
             SocketAddr::new(
@@ -1406,10 +1189,6 @@ mod tests {
         ] {
             assert!(!debug.contains(secret), "{debug}");
         }
-        let v1_debug = format!("{:?}", mobile_config());
-        assert!(!v1_debug.contains("b831381d-6324-4d53-ad4f-8cda48b30811"));
-        assert!(!v1_debug.contains("WlpaWlpa"));
-        assert!(!v1_debug.contains("vless://"));
 
         let bad = AndroidEngineConfig {
             v2_uri: Some(format!(
@@ -1432,20 +1211,19 @@ mod tests {
         let cfg: AndroidEngineConfig =
             serde_json::from_str(&format!(r#"{{"v2_uri":"{}"}}"#, crate::TEST_V2_URI))
                 .expect("v2 config JSON");
-        assert!(cfg.vless_uri.is_empty());
         assert_eq!(cfg.v2_uri.as_deref(), Some(crate::TEST_V2_URI));
     }
 
     #[test]
     fn max_tcp_connections_defaults_scales_and_validates_bounds() {
         let default_cfg = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             ..AndroidEngineConfig::default()
         };
         assert_eq!(default_cfg.tcp_stack_config().max_connections, 128);
 
         let high_ram = AndroidEngineConfig {
-            vless_uri: TEST_VLESS_URI.to_owned(),
+            v2_uri: Some(crate::TEST_V2_URI.to_owned()),
             max_tcp_connections: Some(256),
             ..AndroidEngineConfig::default()
         };
@@ -1454,7 +1232,7 @@ mod tests {
 
         for invalid in [0, 32, 257, 1024] {
             let bad = AndroidEngineConfig {
-                vless_uri: TEST_VLESS_URI.to_owned(),
+                v2_uri: Some(crate::TEST_V2_URI.to_owned()),
                 max_tcp_connections: Some(invalid),
                 ..AndroidEngineConfig::default()
             };

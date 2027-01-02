@@ -4,7 +4,7 @@ Native Android client for `beam`. The Rust tunnel runs in the isolated `:vpn`
 process. The UI is Kotlin with XML layouts and Material 3.
 
 Current release: `2.0.0`. Release APKs are signed with the persistent release
-keystore. The app imports `vless://` and `beam2://` profiles, uses full-cone
+keystore. The app imports `beam2://` profiles, uses full-cone
 UDP over Beam v2, and applies the 45 s active / 120 s screen-off mobile
 keepalive; the client heavy-socket budget is shared `12 MiB` receive /
 `1.5 MiB` send. CI: 6/6 workflows passed on the `2.0.0` version bump commit.
@@ -92,7 +92,7 @@ persistent release keystore on the local machine (kept outside the repository).
 ## First run
 
 1. Open **Profiles**.
-2. Tap the add button and paste a `vless://` or `beam2://` link, or tap the QR
+2. Tap the add button and paste a `beam2://` link, or tap the QR
    button and scan the QR code.
 3. Tap the profile. The check mark shows the active profile.
 4. Open **Dashboard** and tap **Connect**.
@@ -186,8 +186,7 @@ reports the state through the `beam` tag.
   IPv4 routes instead and drops IPv6 bypass CIDRs on that API level.
 - Split tunneling covers this app and the bypass CIDRs. Per-app proxy is not
   included.
-- The native library (`beam-core`) parses `vless://` links strictly. The plain
-  URI fallback runs only when `libbeam_android.so` is unavailable.
 - The Kotlin link validator checks `beam2://` structure and the required
-  certificate pin. A `beam2://` profile sends `v2_uri` and uses the built-in
-  DoH interceptor when a DoH URL is set; a blank DoH URL advertises `1.1.1.1`.
+  certificate pin. The native library parses the `v2_uri` strictly when the
+  engine starts. A `beam2://` profile sends `v2_uri` and uses the built-in DoH
+  interceptor when a DoH URL is set; a blank DoH URL advertises `1.1.1.1`.

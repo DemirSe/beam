@@ -232,7 +232,7 @@ object VpnServiceDecisions {
      * observation, a different underlying network, a changed interface, a lost
      * or replaced link address, degradation, or a pending redelivery. Same-handle
      * DNS, route, and MTU-only changes keep flows: 5G <-> 4G churn commonly
-     * rewrites them without invalidating existing TCP/XUDP sockets.
+     * rewrites them without invalidating existing TCP/UDP sockets.
      *
      * [pathInterrupted] means a *prolonged* validation interruption, already
      * filtered through [validationFlapNeedsReset] so a brief same-network flap

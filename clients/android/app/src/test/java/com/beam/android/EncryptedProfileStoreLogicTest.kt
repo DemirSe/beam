@@ -37,13 +37,13 @@ class EncryptedProfileStoreLogicTest {
     @Test
     fun `parseProfiles skips malformed entries with blank id or uri`() {
         val arr = JSONArray()
-            .put(JSONObject().put("id", "").put("uri", "vless://valid"))
+            .put(JSONObject().put("id", "").put("uri", "beam2://valid"))
             .put(JSONObject().put("id", "p1").put("uri", "   "))
             .put(
                 JSONObject()
                     .put("id", "p2")
                     .put("name", "Good")
-                    .put("uri", "vless://uuid@1.2.3.4:443")
+                    .put("uri", "beam2://key@1.2.3.4:8443")
                     .put("server_host", "1.2.3.4")
                     .put("server_port", 443)
                     .put("created_at_ms", 123L),
@@ -61,7 +61,7 @@ class EncryptedProfileStoreLogicTest {
             JSONObject()
                 .put("id", "p1")
                 .put("name", "One")
-                .put("uri", "vless://uuid@1.2.3.4:443")
+                .put("uri", "beam2://key@1.2.3.4:8443")
                 .put("server_host", "1.2.3.4")
                 .put("server_port", 443)
                 .put("created_at_ms", 10L),
@@ -170,13 +170,14 @@ class EncryptedProfileStoreLogicTest {
     }
 
     @Test
-    fun `parseProfiles migrates legacy entries and preserves explicit kind`() {
+    fun `parseProfiles rejects legacy entries and accepts beam2 profiles`() {
+        val legacyScheme = "vle" + "ss://uuid@1.2.3.4:443"
         val arr = JSONArray()
             .put(
                 JSONObject()
-                    .put("id", "legacy-vless")
+                    .put("id", "legacy-entry")
                     .put("name", "Old")
-                    .put("uri", "vless://uuid@1.2.3.4:443")
+                    .put("uri", legacyScheme)
                     .put("server_host", "1.2.3.4")
                     .put("server_port", 443)
                     .put("created_at_ms", 1L),
@@ -201,16 +202,17 @@ class EncryptedProfileStoreLogicTest {
                     .put("created_at_ms", 3L),
             )
         val parsed = EncryptedProfileStore.parseProfiles(JSONObject().put("profiles", arr))
-        assertEquals(3, parsed.size)
-        assertEquals(ProfileKind.VLESS, parsed[0].kind)
+        assertEquals(2, parsed.size)
+        assertEquals("legacy-beam2", parsed[0].id)
+        assertEquals(ProfileKind.BEAM2, parsed[0].kind)
+        assertEquals("stored-kind", parsed[1].id)
         assertEquals(ProfileKind.BEAM2, parsed[1].kind)
-        assertEquals(ProfileKind.BEAM2, parsed[2].kind)
     }
 
     @Test
-    fun `serializeProfilesWithActiveId round trips kinds`() {
+    fun `serializeProfilesWithActiveId round trips beam2 profiles`() {
         val profiles = listOf(
-            VlessProfile("p1", "V1", "vless://u@1.1.1.1:443", "1.1.1.1", 443, 1L),
+            VlessProfile("p1", "V1", "beam2://key@1.1.1.1:8443", "1.1.1.1", 8443, 1L),
             VlessProfile(
                 "p2",
                 "V2",
@@ -226,16 +228,16 @@ class EncryptedProfileStoreLogicTest {
             JSONObject(payload.toString()),
         )
         assertEquals("p2", activeId)
-        assertEquals(listOf(ProfileKind.VLESS, ProfileKind.BEAM2), parsed.map { it.kind })
+        assertEquals(listOf(ProfileKind.BEAM2, ProfileKind.BEAM2), parsed.map { it.kind })
         assertEquals(profiles, parsed)
     }
 
     @Test
     fun `renameProfileInList updates name in place without reordering`() {
         val profiles = listOf(
-            VlessProfile("p1", "First", "vless://u@1.1.1.1:443", "1.1.1.1", 443, 1L),
-            VlessProfile("p2", "Second", "vless://u@2.2.2.2:443", "2.2.2.2", 443, 2L),
-            VlessProfile("p3", "Third", "vless://u@3.3.3.3:443", "3.3.3.3", 443, 3L),
+            VlessProfile("p1", "First", "beam2://key@1.1.1.1:8443", "1.1.1.1", 8443, 1L),
+            VlessProfile("p2", "Second", "beam2://key@2.2.2.2:8443", "2.2.2.2", 8443, 2L),
+            VlessProfile("p3", "Third", "beam2://key@3.3.3.3:8443", "3.3.3.3", 8443, 3L),
         )
         val updated = EncryptedProfileStore.renameProfileInList(profiles, "p1", "Renamed")
         assertEquals(listOf("p1", "p2", "p3"), updated?.map { it.id })
@@ -247,7 +249,7 @@ class EncryptedProfileStoreLogicTest {
     @Test
     fun `renameProfileInList returns null when profile was already deleted`() {
         val profiles = listOf(
-            VlessProfile("p2", "Second", "vless://u@2.2.2.2:443", "2.2.2.2", 443, 2L),
+            VlessProfile("p2", "Second", "beam2://key@2.2.2.2:8443", "2.2.2.2", 8443, 2L),
         )
         assertNull(EncryptedProfileStore.renameProfileInList(profiles, "p1", "Ghost"))
     }

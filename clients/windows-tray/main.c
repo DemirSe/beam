@@ -683,7 +683,7 @@ static void open_config_admin(void)
 
     if (g_config_path[0] == L'\0') {
         MessageBoxW(g_window,
-                    L"No config file yet. Use \"Import vless:// or beam2:// link...\" first.",
+                    L"No config file yet. Use \"Import beam2:// link...\" first.",
                     APP_TITLE, MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -695,7 +695,7 @@ static void open_config_admin(void)
         err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             MessageBoxW(g_window,
-                        L"No config file yet. Use \"Import vless:// or beam2:// link...\" first.",
+                        L"No config file yet. Use \"Import beam2:// link...\" first.",
                         APP_TITLE, MB_OK | MB_ICONINFORMATION);
             return;
         }
@@ -793,7 +793,7 @@ static void show_menu(void)
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (reachable ? MF_ENABLED : MF_GRAYED),
-                IDM_IMPORT, L"Import vless:// or beam2:// link...");
+                IDM_IMPORT, L"Import beam2:// link...");
     AppendMenuW(menu, MF_STRING, IDM_CONFIG, L"Open Config (Admin)...");
     AppendMenuW(menu, MF_STRING, IDM_LOG, L"Open Log");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -822,7 +822,7 @@ static BOOL import_link_from_dialog(HWND dialog)
     command[0] = '\0';
 
     if (GetDlgItemTextW(dialog, IDC_LINK_EDIT, wide, ARRAYSIZE(wide)) <= 0) {
-        MessageBoxW(dialog, L"Paste a vless:// or beam2:// link first.", APP_TITLE,
+        MessageBoxW(dialog, L"Paste a beam2:// link first.", APP_TITLE,
                     MB_OK | MB_ICONINFORMATION);
         return FALSE;
     }
@@ -831,7 +831,7 @@ static BOOL import_link_from_dialog(HWND dialog)
         MessageBoxW(dialog, L"That link is too long.", APP_TITLE,
                     MB_OK | MB_ICONWARNING);
     } else if (!beam_ipc_prepare_import_link(utf8, command, sizeof command)) {
-        MessageBoxW(dialog, L"That is not a valid vless:// or beam2:// link.", APP_TITLE,
+        MessageBoxW(dialog, L"That is not a valid beam2:// link.", APP_TITLE,
                     MB_OK | MB_ICONWARNING);
     } else if (!queue_push(CMD_IMPORT, command)) {
         MessageBoxW(dialog, L"The tray is busy. Try again.", APP_TITLE,
@@ -840,7 +840,7 @@ static BOOL import_link_from_dialog(HWND dialog)
         queued = TRUE;
     }
 
-    /* The link may carry a UUID and keys; drop it from our stack at once. */
+    /* The link may carry a key and certificate pin; drop it from our stack at once. */
     SetDlgItemTextW(dialog, IDC_LINK_EDIT, L"");
     SecureZeroMemory(wide, sizeof wide);
     SecureZeroMemory(utf8, sizeof utf8);
@@ -920,8 +920,8 @@ static void on_command_done(CommandKind kind, BOOL ok)
     if (ok) {
         if (kind == CMD_IMPORT) {
             const wchar_t *msg = beam_tray_can_disconnect(g_tray_state)
-                ? L"vless:// or beam2:// link imported. Click Restart to switch to the new server."
-                : L"vless:// or beam2:// link imported. Click Connect to start the tunnel.";
+                ? L"beam2:// link imported. Click Restart to switch to the new server."
+                : L"beam2:// link imported. Click Connect to start the tunnel.";
             MessageBoxW(g_window, msg, APP_TITLE, MB_OK | MB_ICONINFORMATION);
         }
         return;
