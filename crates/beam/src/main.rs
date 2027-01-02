@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -9,18 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-mod generate;
 mod generate_v2;
 
 use anyhow::Context;
-use beam_core::address::{Address, NetLocation};
 use beam_core::admission::IpLimiter;
 use beam_core::config::{Config, LogLevel, format_path};
-use beam_core::tls::server::COVER_MAX_CONCURRENCY;
-use beam_core::tls::{
-    MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TlsServerConfig, handle_connection_admitted,
-};
-use beam_core::xudp::{XudpConfig, XudpSessionLimiter};
 
 use clap::{Parser, Subcommand};
 use tokio::net::{TcpListener, TcpSocket};
@@ -28,42 +21,11 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep};
 
-/// Five minutes tolerates ordinary NTP skew while closing the replay window
-/// left when the cache expires.
-const REALITY_TIMESTAMP_WINDOW: Duration = Duration::from_secs(300);
-
-/// Exact-replay entries remembered per configured authenticated connection.
-const REPLAY_CAPACITY_PER_CONNECTION: usize = 128;
-const REPLAY_CAPACITY_MIN: usize = 4_096;
-const REPLAY_CAPACITY_MAX: usize = 131_072;
-
 /// Accept backoff after a successful accept, and after a failure.
 const ACCEPT_BACKOFF_START: Duration = Duration::from_millis(10);
 const ACCEPT_BACKOFF_LIMIT: Duration = Duration::from_secs(1);
 
-/// Upper bound for the UDP idle clock on the XUDP path.
-///
-/// Xray/sing-box clients close a UDP flow with the TCP stream, not with an `End`
-/// frame, so they keep the stream open for their own UDP NAT timeout (sing-box:
-/// 300 s). The TCP idle timeout therefore overstates how long a UDP flow is
-/// useful, and the permit or session slot it holds outlives the traffic.
-const MAX_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Upper bound for UDP bind, resolve, write, and shutdown waits.
-const MAX_UDP_IO_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Floor that keeps the shortest valid idle timeout from truncating UDP I/O.
-const MIN_UDP_IO_TIMEOUT: Duration = Duration::from_secs(1);
-
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BEAM_GIT_HASH"), ")");
-
-/// Identity values published in `config.example.toml`.
-///
-/// Startup and `--check` reject a configuration that still holds them, so a
-/// copied sample is never mistaken for a deployment-ready identity. Both
-/// values are public test data; the error names fields only.
-const SAMPLE_PRIVATE_KEY: [u8; 32] = [0x5a; 32];
-const SAMPLE_SHORT_ID: &str = "0123456789abcdef";
 
 /// Default Tokio blocking thread pool size when `BEAM_MAX_BLOCKING_THREADS` is
 /// unset or invalid.
@@ -114,28 +76,6 @@ fn parse_max_blocking_threads(raw: Option<OsString>) -> (usize, Option<BlockingT
     }
 }
 
-/// Computes the effective per-mux XUDP active session cap and identifies which
-/// configured limit binds it (`max_xudp_sessions`, `max_udp_destinations`, or
-/// `both`).
-fn effective_xudp_per_mux_limit(
-    max_xudp_sessions: u32,
-    max_udp_destinations: u32,
-) -> (usize, &'static str) {
-    let global_half = (usize::try_from(max_xudp_sessions).unwrap_or(usize::MAX) / 2).max(1);
-    let per_mux_table = usize::try_from(max_udp_destinations)
-        .unwrap_or(usize::MAX)
-        .clamp(1, usize::from(u16::MAX) + 1);
-    let effective = global_half.min(per_mux_table);
-    let binding = if per_mux_table < global_half {
-        "max_udp_destinations"
-    } else if global_half < per_mux_table {
-        "max_xudp_sessions"
-    } else {
-        "both"
-    };
-    (effective, binding)
-}
-
 /// Computes the effective pre-auth slot count and per-IP pre-auth cap shared
 /// between `--check` and server startup.
 fn preauth_limits(max_connections: u32, configured_max_preauth_per_ip: u32) -> (usize, u32) {
@@ -143,22 +83,6 @@ fn preauth_limits(max_connections: u32, configured_max_preauth_per_ip: u32) -> (
     let effective_max_preauth_per_ip =
         configured_max_preauth_per_ip.min(max_pending_handshakes as u32);
     (max_pending_handshakes, effective_max_preauth_per_ip)
-}
-
-/// Computes the observable ceiling on a simultaneous unauthenticated probe
-/// burst.
-///
-/// The pre-auth limiter is checked before a ClientHello is read, so every
-/// connection in flight during a burst needs a pre-auth slot, while a relay
-/// keeps its cover slot until it ends. A burst above the effective per-source
-/// pre-auth cap is therefore dropped at accept and never reaches the cover cap;
-/// the ceiling an observer can measure is
-/// `min(effective max_preauth_per_ip, COVER_MAX_CONCURRENCY)`. The deployment
-/// also needs `clamp(max_connections, 16, 256)` pre-auth slots. A drip is not
-/// bounded by this number: pre-auth slots recycle, so it can hold up to the
-/// cover cap in relays.
-fn cover_ceiling(effective_max_preauth_per_ip: u32) -> u32 {
-    effective_max_preauth_per_ip.min(COVER_MAX_CONCURRENCY as u32)
 }
 
 /// Resolves the soft pipe-page limit and identifies whether it came from
@@ -179,55 +103,20 @@ fn resolve_page_size(measured: Option<u64>) -> (u64, &'static str) {
     }
 }
 
-/// Bounds the exact-replay cache for the configured connection pool.
-///
-/// The README promises `max_connections * 128` bounded to 4096..131072. A full
-/// cache rejects new authenticated handshakes instead of evicting a live id.
-fn replay_capacity(max_connections: u32) -> usize {
-    usize::try_from(max_connections)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(REPLAY_CAPACITY_PER_CONNECTION)
-        .clamp(REPLAY_CAPACITY_MIN, REPLAY_CAPACITY_MAX)
+/// Idle heap trim is due only when no handshake or authenticated connection
+/// is active.
+fn idle_trim_due(preauth_active: usize, authenticated_active: usize) -> bool {
+    preauth_active == 0 && authenticated_active == 0
 }
 
-/// Caps the UDP idle clock without changing the TCP relay idle timeout.
-fn udp_idle_clock(idle_timeout_ms: u64) -> Duration {
-    Duration::from_millis(idle_timeout_ms).min(MAX_UDP_IDLE_TIMEOUT)
-}
-
-/// Derives the UDP I/O deadline independently of the TLS handshake deadline.
-///
-/// 30 s is half the 60 s UDP idle cap, so a stalled I/O wait cannot outlive a
-/// usable flow; 1 s is the minimum valid configured idle timeout, so a short
-/// idle clock cannot truncate an ordinary UDP send or shutdown.
-fn udp_io_timeout(idle_timeout_ms: u64) -> Duration {
-    Duration::from_millis(idle_timeout_ms)
-        .min(MAX_UDP_IO_TIMEOUT)
-        .max(MIN_UDP_IO_TIMEOUT)
-}
-
-/// Idle heap trim is due only when no handshake, connection, or XUDP
-/// session is active.
-fn idle_trim_due(preauth_active: usize, authenticated_active: usize, xudp_active: usize) -> bool {
-    preauth_active == 0 && authenticated_active == 0 && xudp_active == 0
-}
-
-#[cfg(test)]
-mod udp_io_timeout_tests {
-    use super::*;
-
-    #[test]
-    fn udp_io_timeout_is_bounded_for_small_and_large_idle_clocks() {
-        assert_eq!(udp_io_timeout(500), MIN_UDP_IO_TIMEOUT);
-        assert_eq!(udp_io_timeout(1_000), Duration::from_secs(1));
-        assert_eq!(udp_io_timeout(300_000), MAX_UDP_IO_TIMEOUT);
-        assert_eq!(udp_io_timeout(86_400_000), MAX_UDP_IO_TIMEOUT);
-    }
-}
-
-/// High-performance VLESS + REALITY + Vision server.
+/// Beam v2 server: TCP + TLS 1.3 with multi-identity authentication.
 #[derive(Debug, Parser)]
-#[command(name = "beam", version = VERSION, about, args_conflicts_with_subcommands = true)]
+#[command(
+    name = "beam",
+    version = VERSION,
+    about = "Beam v2 server (TCP + TLS 1.3)",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     /// Path to the TOML configuration file.
     #[arg(short, long, default_value = "/etc/beam/config.toml")]
@@ -243,23 +132,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generate a UUID, REALITY keypair, short id, and client VLESS link.
-    Generate(generate::GenerateArgs),
     /// Generate a Beam v2 identity key, `[[v2.users]]` snippet, and `beam2://` link.
     GenerateV2(generate_v2::GenerateV2Args),
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if let Some(Command::Generate(args)) = &cli.command {
-        return generate::run(args);
-    }
     if let Some(Command::GenerateV2(args)) = &cli.command {
         return generate_v2::run(args);
     }
     // `BEAM_MAX_BLOCKING_THREADS` sizes Tokio's blocking pool used by DNS
-    // resolution and file I/O; Vision `splice(2)` runs asynchronously on
-    // Tokio's epoll reactor and does not consume blocking threads.
+    // resolution and file I/O.
     let (max_blocking_threads, blocking_threads_fallback) =
         parse_max_blocking_threads(std::env::var_os("BEAM_MAX_BLOCKING_THREADS"));
     let worker_threads = resolve_worker_threads(std::thread::available_parallelism().ok());
@@ -357,12 +240,9 @@ async fn async_main(
         .validate_fd_budget(fd_basis.effective)
         .with_context(|| format!("file descriptor budget for `{config_path}`"))?;
     warn_if_config_permissions_are_loose(&cli.config);
-    // Fail closed even if a caller constructed a `Config` without validation:
-    // a copied example must never start with the published sample identity.
-    reject_sample_identity(&config)?;
 
     let max_connections = config.limits.max_connections as usize;
-    // Pre-auth slots bound ClientHello reads, not data-path relays. Keep this
+    // Pre-auth slots bound handshakes, not data-path relays. Keep this
     // small enough that a scanner flood cannot pin every permit, but large
     // enough for a browser's parallel connection burst.
     let (max_pending_handshakes, max_preauth_per_ip) = preauth_limits(
@@ -377,24 +257,6 @@ async fn async_main(
             "max_preauth_per_ip clamped to the pre-auth slot count"
         );
     }
-    // A pre-auth cap below the cover cap is the observable ceiling: the excess
-    // probes are dropped before their ClientHello is read, so the cover is
-    // never dialed. Warn because a generated or copied config can set it
-    // without the owner knowing it lowers the cover behaviour.
-    let effective_cover_ceiling = cover_ceiling(max_preauth_per_ip);
-    if effective_cover_ceiling < COVER_MAX_CONCURRENCY as u32 {
-        tracing::warn!(
-            cover_max_concurrency = COVER_MAX_CONCURRENCY,
-            max_preauth_per_ip,
-            effective_cover_ceiling,
-            "a configured limit lowers the cover ceiling below the cover cap; \
-             a probe burst above it is dropped without a cover dial"
-        );
-    }
-    let (xudp_per_mux_limit, xudp_per_mux_binding) = effective_xudp_per_mux_limit(
-        config.limits.max_xudp_sessions,
-        config.limits.max_udp_destinations,
-    );
     let host_somaxconn = beam_sys::tcp_somaxconn();
     if let Some(cap) = host_somaxconn
         && config.limits.listen_backlog > cap
@@ -408,31 +270,17 @@ async fn async_main(
 
     if cli.check {
         // `validate_limits` covers syntax and scalar bounds; constructing the
-        // same runtime configuration catches derived failures (XUDP limits,
-        // TLS material) before systemd's ExecStartPre says OK and the
-        // real start crash-loops. This performs no bind or network I/O.
-        if config.v1().is_some() {
-            build_tls_config(&config)
-                .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?;
-        }
-        if let Some(v2) = &config.v2 {
-            build_v2_server_config(v2, &config.limits, false)
-                .context("invalid [v2] runtime configuration")?;
-        }
+        // same runtime configuration catches derived failures (TLS material)
+        // before systemd's ExecStartPre says OK and the real start
+        // crash-loops. This performs no bind or network I/O.
+        build_v2_server_config(&config.v2, &config.limits, false)
+            .context("invalid [v2] runtime configuration")?;
         let mut stdout = std::io::stdout().lock();
-        match (&config.server, &config.v2) {
-            (Some(server), _) => writeln!(
-                stdout,
-                "configuration is valid: {config_path} (beam {VERSION}; listener {} not bound)",
-                server.listen
-            ),
-            (None, Some(v2)) => writeln!(
-                stdout,
-                "configuration is valid: {config_path} (beam {VERSION}; v2-only listener {} not bound)",
-                v2.listen
-            ),
-            (None, None) => anyhow::bail!("configuration has no listener"),
-        }
+        writeln!(
+            stdout,
+            "configuration is valid: {config_path} (beam {VERSION}; v2 listener {} not bound)",
+            config.v2.listen
+        )
         .context("could not write configuration check result")?;
         if config.limits.max_preauth_per_ip != max_preauth_per_ip {
             writeln!(
@@ -450,21 +298,8 @@ async fn async_main(
             )
             .context("could not write configuration check result")?;
         }
-        writeln!(
-            stdout,
-            "effective cover ceiling for a probe burst: {effective_cover_ceiling} \
-             (min of limits.max_preauth_per_ip {max_preauth_per_ip} and cover cap {COVER_MAX_CONCURRENCY})"
-        )
-        .context("could not write configuration check result")?;
         writeln!(stdout, "effective fd budget basis: {}", fd_basis.describe())
             .context("could not write configuration check result")?;
-        writeln!(
-            stdout,
-            "effective xudp per-mux sessions: {xudp_per_mux_limit} \
-             (binding limit: {xudp_per_mux_binding}; max_xudp_sessions={}, max_udp_destinations={})",
-            config.limits.max_xudp_sessions, config.limits.max_udp_destinations
-        )
-        .context("could not write configuration check result")?;
         match host_somaxconn {
             Some(cap) if config.limits.listen_backlog > cap => {
                 writeln!(
@@ -491,18 +326,17 @@ async fn async_main(
                 .context("could not write configuration check result")?;
             }
         }
-        if let Some(v2) = &config.v2 {
-            writeln!(
-                stdout,
-                "v2 listener: {} (sni={}, users={}, replay_window_secs={}, allow_private_egress={}, not bound)",
-                v2.listen,
-                v2.sni,
-                v2.users.len(),
-                v2.replay_window_secs,
-                v2.allow_private_egress
-            )
-            .context("could not write configuration check result")?;
-        }
+        let v2 = &config.v2;
+        writeln!(
+            stdout,
+            "v2 listener: {} (sni={}, users={}, replay_window_secs={}, allow_private_egress={}, not bound)",
+            v2.listen,
+            v2.sni,
+            v2.users.len(),
+            v2.replay_window_secs,
+            v2.allow_private_egress
+        )
+        .context("could not write configuration check result")?;
         return Ok(false);
     }
 
@@ -567,50 +401,37 @@ async fn async_main(
         pipe_size = relay_pipe_size,
         "relay pipe budget"
     );
-    let tls_config = match config.v1() {
-        Some(_) => Some(Arc::new(
-            build_tls_config(&config)
-                .with_context(|| format!("invalid runtime configuration in `{config_path}`"))?
-                .with_connection_limiter(Arc::clone(&authenticated))
-                .with_splice_limiter(Arc::clone(&splice_permits))
-                .with_relay_pipe_size(relay_pipe_size),
-        )),
-        None => None,
-    };
-    let (listener, ipv6_only) = match &config.server {
-        Some(server) => {
-            let listener = bind_listener(server.listen, config.limits.listen_backlog)?;
-            let ipv6_only = listener_ipv6_only_label(&listener, server.listen);
-            (Some(listener), Some(ipv6_only))
-        }
-        None => (None, None),
-    };
+    let metrics = Arc::new(beam_core::metrics::Metrics::default());
     let (v2_shutdown_tx, v2_shutdown_rx) = tokio::sync::watch::channel(false);
-    let v2_task = if let Some(v2) = &config.v2 {
-        let v2_cfg = Arc::new(
-            build_v2_server_config(v2, &config.limits, true)
-                .with_context(|| format!("invalid [v2] runtime configuration in `{config_path}`"))?
-                .with_direct_splice_budget(Arc::clone(&splice_permits), relay_pipe_size),
-        );
-        let v2_listener = bind_listener(v2.listen, config.limits.listen_backlog)?;
-        tracing::info!(
-            version = VERSION,
-            listen = %v2.listen,
-            sni = %v2.sni,
-            users = v2.users.len(),
-            replay_window_secs = v2.replay_window_secs,
-            allow_private_egress = v2.allow_private_egress,
-            v2_only = config.v1().is_none(),
-            "beam v2 listener active"
-        );
+    let v2_cfg = Arc::new(
+        build_v2_server_config(&config.v2, &config.limits, true)
+            .with_context(|| format!("invalid [v2] runtime configuration in `{config_path}`"))?
+            .with_direct_splice_budget(Arc::clone(&splice_permits), relay_pipe_size),
+    );
+    let v2_listener = bind_listener(config.v2.listen, config.limits.listen_backlog)?;
+    let ipv6_only = listener_ipv6_only_label(&v2_listener, config.v2.listen);
+    tracing::info!(
+        version = VERSION,
+        listen = %config.v2.listen,
+        ipv6_only,
+        sni = %config.v2.sni,
+        users = config.v2.users.len(),
+        replay_window_secs = config.v2.replay_window_secs,
+        allow_private_egress = config.v2.allow_private_egress,
+        max_connections,
+        max_pending_handshakes,
+        max_preauth_per_ip,
+        listen_backlog_requested = config.limits.listen_backlog,
+        listen_backlog_host_cap = ?host_somaxconn,
+        shutdown_drain_ms = config.limits.shutdown_drain_ms,
+        "beam v2 listener active"
+    );
+    let v2_task = {
         let shared_authenticated = Arc::clone(&authenticated);
         let shared_preauth = Arc::clone(&preauth);
-        let shared_metrics = tls_config.as_ref().map_or_else(
-            || Arc::new(beam_core::metrics::Metrics::default()),
-            |tls| tls.metrics(),
-        );
+        let shared_metrics = Arc::clone(&metrics);
         let mut shutdown = v2_shutdown_rx;
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut backoff = ACCEPT_BACKOFF_START;
             loop {
                 let accepted = tokio::select! {
@@ -668,154 +489,61 @@ async fn async_main(
                 ));
             }
             drop(v2_listener);
-        }))
-    } else {
-        None
+        })
     };
-    if let (Some(server), Some(v1_tls)) = (config.server.as_ref(), tls_config.as_ref()) {
-        let metrics = v1_tls.metrics();
-        let xudp_limiter = v1_tls.xudp_limiter();
-
-        tracing::info!(
-            version = VERSION,
-            listen = %server.listen,
-            ipv6_only = ipv6_only.unwrap_or("n/a"),
-            max_connections,
-            max_pending_handshakes,
-            max_preauth_per_ip,
-            max_xudp_sessions = config.limits.max_xudp_sessions,
-            xudp_per_mux_limit,
-            xudp_per_mux_binding,
-            listen_backlog_requested = config.limits.listen_backlog,
-            listen_backlog_host_cap = ?host_somaxconn,
-            shutdown_drain_ms = config.limits.shutdown_drain_ms,
-            "beam listening"
-        );
-
-        let metrics_task = Arc::clone(&metrics);
-        let preauth_gauge = Arc::clone(&preauth);
-        let authenticated_gauge = Arc::clone(&authenticated);
-        let replay_config = Arc::clone(v1_tls);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last = metrics_task.snapshot();
-            let mut last_preauth_active =
+    let metrics_task = Arc::clone(&metrics);
+    let preauth_gauge = Arc::clone(&preauth);
+    let authenticated_gauge = Arc::clone(&authenticated);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last = metrics_task.snapshot();
+        let mut last_preauth_active =
+            max_pending_handshakes.saturating_sub(preauth_gauge.available_permits());
+        let mut last_authenticated_active =
+            max_connections.saturating_sub(authenticated_gauge.available_permits());
+        let mut last_pressure = PressureCounters::from_snapshot(&last);
+        loop {
+            ticker.tick().await;
+            let current = metrics_task.snapshot();
+            let preauth_active =
                 max_pending_handshakes.saturating_sub(preauth_gauge.available_permits());
-            let mut last_authenticated_active =
+            let authenticated_active =
                 max_connections.saturating_sub(authenticated_gauge.available_permits());
-            let mut last_xudp = xudp_limiter.stats();
-            let mut last_pressure = PressureCounters::from_snapshot(&last);
-            let mut last_replay = replay_config.replay_stats();
-            loop {
-                ticker.tick().await;
-                let current = metrics_task.snapshot();
-                let preauth_active =
-                    max_pending_handshakes.saturating_sub(preauth_gauge.available_permits());
-                let authenticated_active =
-                    max_connections.saturating_sub(authenticated_gauge.available_permits());
-                let xudp = xudp_limiter.stats();
-                let replay = replay_config.replay_stats();
-                let pressure = PressureCounters::from_snapshot(&current);
-                if pressure != last_pressure {
-                    let delta = pressure.delta(last_pressure);
-                    emit_pressure_warning(
-                        delta,
-                        replay,
-                        xudp.high_water,
-                        preauth_active,
-                        authenticated_active,
-                    );
-                    last_pressure = pressure;
-                }
-                if current != last
-                    || preauth_active != last_preauth_active
-                    || authenticated_active != last_authenticated_active
-                    || xudp != last_xudp
-                    || replay != last_replay
-                {
-                    tracing::info!(
-                        preauth_rejected = current.preauth_rejected,
-                        preauth_rejected_global = current.preauth_rejected_global,
-                        preauth_rejected_per_ip = current.preauth_rejected_per_ip,
-                        cover_limited = current.cover_limited,
-                        cover_limited_global = current.cover_limited_global,
-                        cover_limited_per_ip = current.cover_limited_per_ip,
-                        connection_limited = current.connection_limited,
-                        accept_errors = current.accept_errors,
-                        accept_errors_resource = current.accept_errors_resource,
-                        xudp_rejected_per_stream = current.xudp_rejected_per_stream,
-                        xudp_rejected_global = current.xudp_rejected_global,
-                        xudp_retained_evicted = current.xudp_retained_evicted,
-                        xudp_replies_dropped = current.xudp_replies_dropped,
-                        xudp_send_dropped = current.xudp_send_dropped,
-                        xudp_end_dropped = current.xudp_end_dropped,
-                        replay_rejected = current.replay_rejected,
-                        replay_cache_full = current.replay_cache_full,
-                        auth_failures = current.auth_failures,
-                        auth_parse_failed = current.auth_parse_failed,
-                        auth_tls13_required = current.auth_tls13_required,
-                        auth_server_name_mismatch = current.auth_server_name_mismatch,
-                        auth_invalid_session_id = current.auth_invalid_session_id,
-                        auth_key_share_invalid = current.auth_key_share_invalid,
-                        auth_key_agreement_failed = current.auth_key_agreement_failed,
-                        auth_decrypt_failed = current.auth_decrypt_failed,
-                        auth_unsupported_client_version = current.auth_unsupported_client_version,
-                        auth_timestamp_out_of_range = current.auth_timestamp_out_of_range,
-                        auth_unknown_short_id = current.auth_unknown_short_id,
-                        auth_other_failed = current.auth_other_failed,
-                        replay_cache_entries = replay.entries,
-                        replay_in_flight = replay.in_flight,
-                        replay_capacity = replay.capacity,
-                        splice_fallback = current.splice_fallback,
-                        splice_permit_exhausted = current.splice_permit_exhausted,
-                        splice_fd_error = current.splice_fd_error,
-                        relay_shutdown_timeout = current.relay_shutdown_timeout,
-                        xudp_new_frames = current.xudp_new_frames,
-                        xudp_new_global_id = current.xudp_new_global_id,
-                        xudp_new_failed = current.xudp_new_failed,
-                        xudp_resolution_rejected = current.xudp_resolution_rejected,
-                        xudp_end_frames = current.xudp_end_frames,
-                        xudp_admitted_fresh = current.xudp_admitted_fresh,
-                        xudp_admitted_reattach = current.xudp_admitted_reattach,
-                        xudp_closed_end = current.xudp_closed_end,
-                        xudp_closed_replaced = current.xudp_closed_replaced,
-                        xudp_closed_idle = current.xudp_closed_idle,
-                        xudp_closed_error = current.xudp_closed_error,
-                        xudp_closed_mux = current.xudp_closed_mux,
-                        xudp_retained_inserted = current.xudp_retained_inserted,
-                        xudp_retained_reattached = current.xudp_retained_reattached,
-                        xudp_retained_expired = current.xudp_retained_expired,
-                        xudp_retained_replaced = current.xudp_retained_replaced,
-                        xudp_retained_discarded = current.xudp_retained_discarded,
-                        xudp_active = xudp.active,
-                        xudp_retained = xudp.retained,
-                        xudp_live_tables = xudp.live_tables,
-                        xudp_live_handlers = xudp.live_handlers,
-                        xudp_used = xudp.used,
-                        xudp_available = xudp.available,
-                        xudp_high_water = xudp.high_water,
-                        xudp_unattributed = xudp.unattributed,
-                        preauth_active,
-                        authenticated_active,
-                        "runtime counters"
-                    );
-                    last = current;
-                    last_preauth_active = preauth_active;
-                    last_authenticated_active = authenticated_active;
-                    last_xudp = xudp;
-                    last_replay = replay;
-                }
-                // Idle-only: trim freed heap pages to the OS once a minute,
-                // never while handshakes, connections, or XUDP sessions run.
-                if idle_trim_due(preauth_active, authenticated_active, xudp.active)
-                    && beam_sys::trim_allocator_heap()
-                {
-                    tracing::debug!("trimmed idle allocator heap");
-                }
+            let pressure = PressureCounters::from_snapshot(&current);
+            if pressure != last_pressure {
+                let delta = pressure.delta(last_pressure);
+                emit_pressure_warning(delta, preauth_active, authenticated_active);
+                last_pressure = pressure;
             }
-        });
-    }
+            if current != last
+                || preauth_active != last_preauth_active
+                || authenticated_active != last_authenticated_active
+            {
+                tracing::info!(
+                    preauth_rejected = current.preauth_rejected,
+                    preauth_rejected_global = current.preauth_rejected_global,
+                    preauth_rejected_per_ip = current.preauth_rejected_per_ip,
+                    connection_limited = current.connection_limited,
+                    accept_errors = current.accept_errors,
+                    accept_errors_resource = current.accept_errors_resource,
+                    preauth_active,
+                    authenticated_active,
+                    "runtime counters"
+                );
+                last = current;
+                last_preauth_active = preauth_active;
+                last_authenticated_active = authenticated_active;
+            }
+            // Idle-only: trim freed heap pages to the OS once a minute,
+            // never while handshakes or connections run.
+            if idle_trim_due(preauth_active, authenticated_active)
+                && beam_sys::trim_allocator_heap()
+            {
+                tracing::debug!("trimmed idle allocator heap");
+            }
+        }
+    });
 
     // Only now, with the listener bound and the accept loop about to select on
     // them, do the termination signals become our responsibility. A signal that
@@ -823,93 +551,19 @@ async fn async_main(
     let mut sigterm = signal(SignalKind::terminate()).context("failed to watch SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("failed to watch SIGINT")?;
 
-    // A transient fd shortage must not turn into a permanent outage. `accept`
-    // can fail with EMFILE/ENFILE, ECONNABORTED, or an interrupted syscall;
-    // keep the listener alive and retry with a bounded backoff instead of
-    // dropping the runtime (and any in-flight blocking relays) on the first
-    // error.
-    let first_signal = match (listener, tls_config.as_ref(), config.server.as_ref()) {
-        (Some(listener), Some(v1_tls), Some(_)) => {
-            let metrics = v1_tls.metrics();
-            let mut accept_backoff = ACCEPT_BACKOFF_START;
-            let first_signal = loop {
-                let accepted = tokio::select! {
-                    biased;
-                    signal = termination_signal(&mut sigterm, &mut sigint) => break signal,
-                    accepted = listener.accept() => accepted,
-                };
-                let (stream, peer) = match accepted {
-                    Ok(accepted) => {
-                        accept_backoff = ACCEPT_BACKOFF_START;
-                        accepted
-                    }
-                    Err(error) => {
-                        let failure = beam_sys::AcceptError::classify(&error);
-                        record_accept_failure(&metrics, failure);
-                        tracing::warn!(
-                            %error,
-                            reason = failure.as_str(),
-                            backoff_ms = accept_backoff.as_millis(),
-                            "listener accept failed; retrying"
-                        );
-                        tokio::select! {
-                            biased;
-                            signal = termination_signal(&mut sigterm, &mut sigint) => break signal,
-                            _ = sleep(accept_backoff) => {}
-                        }
-                        accept_backoff = next_accept_backoff(accept_backoff);
-                        continue;
-                    }
-                };
-                // Never block the accept loop on data-path capacity. If every
-                // pre-auth slot is held, drop this connection and keep draining the
-                // kernel backlog; a stalled accept loop turns a handshake flood into a
-                // total outage.
-                let preauth_permit = match preauth.try_acquire(peer.ip()) {
-                    Ok(permit) => permit,
-                    Err(reject) => {
-                        metrics.record_preauth_rejection(reject);
-                        tracing::debug!(%peer, ?reject, "pre-auth handshake limit reached; dropping");
-                        drop(stream);
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
-                };
-                let tls_config = Arc::clone(v1_tls);
-
-                tokio::spawn(async move {
-                    configure_accepted_socket(&stream, peer);
-
-                    match handle_connection_admitted(stream, tls_config, Some(preauth_permit)).await
-                    {
-                        Ok(outcome) => tracing::debug!(%peer, ?outcome, "connection finished"),
-                        Err(error) => tracing::debug!(%peer, %error, "connection failed"),
-                    }
-                });
-            };
-            // Stop accepting immediately, then let established connections finish.
-            drop(listener);
-            first_signal
-        }
-        _ => termination_signal(&mut sigterm, &mut sigint).await,
-    };
+    let first_signal = termination_signal(&mut sigterm, &mut sigint).await;
     let _ = v2_shutdown_tx.send(true);
-    if let Some(task) = v2_task {
-        let _ = task.await;
-    }
+    let _ = v2_task.await;
     tracing::info!(
         signal = first_signal,
         "shutdown signal received; draining connections"
     );
     let deadline = Instant::now() + Duration::from_millis(config.limits.shutdown_drain_ms);
     let remaining = || {
-        // A worker takes its authenticated or cover permit before it releases
-        // pre-auth. Read the predecessor first to avoid missing that handoff.
+        // A worker takes its authenticated permit before it releases pre-auth.
+        // Read the predecessor first to avoid missing that handoff.
         preauth.available_permits() < max_pending_handshakes
             || authenticated.available_permits() < max_connections
-            || tls_config
-                .as_ref()
-                .is_some_and(|tls| tls.cover_inflight() > 0)
     };
     let drain_deadline = match drain_connections(
         deadline,
@@ -926,7 +580,6 @@ async fn async_main(
             tracing::warn!(
                 authenticated_remaining = max_connections - authenticated.available_permits(),
                 preauth_remaining = max_pending_handshakes - preauth.available_permits(),
-                cover_remaining = tls_config.as_ref().map_or(0, |tls| tls.cover_inflight()),
                 "shutdown drain deadline reached; starting runtime shutdown"
             );
             true
@@ -1086,53 +739,6 @@ fn listener_ipv6_only_label(listener: &TcpListener, address: SocketAddr) -> &'st
     }
 }
 
-/// Returns the identity fields that still hold the published sample values.
-fn sample_identity_fields(config: &Config) -> Vec<String> {
-    let mut fields = Vec::new();
-    let Some((_, user, reality)) = config.v1() else {
-        return fields;
-    };
-    if user.id.is_nil() {
-        fields.push("user.id".to_owned());
-    }
-    // X25519 clamping ignores the low three bits and fixes the top two bits.
-    // Compare every effective key bit without copying the secret.
-    let key_difference = reality
-        .private_key
-        .iter()
-        .zip(SAMPLE_PRIVATE_KEY)
-        .enumerate()
-        .fold(0u8, |difference, (index, (actual, sample))| {
-            let mask = match index {
-                0 => 0xf8,
-                31 => 0x3f,
-                _ => 0xff,
-            };
-            difference | ((actual ^ sample) & mask)
-        });
-    if key_difference == 0 {
-        fields.push("reality.private_key".to_owned());
-    }
-    for (index, short_id) in reality.short_ids.iter().enumerate() {
-        if short_id.eq_ignore_ascii_case(SAMPLE_SHORT_ID) {
-            fields.push(format!("reality.short_ids[{index}]"));
-        }
-    }
-    fields
-}
-
-/// Rejects unchanged sample identity values with a field list and no secrets.
-fn reject_sample_identity(config: &Config) -> anyhow::Result<()> {
-    let fields = sample_identity_fields(config);
-    if fields.is_empty() {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "sample identity values are unchanged; replace them before deployment: {}",
-        fields.join(", ")
-    )
-}
-
 /// Warns when the config mode lets other users access the secrets-bearing
 /// file or lets the file's group write it.
 ///
@@ -1214,8 +820,8 @@ fn configure_accepted_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     if let Err(error) = stream.set_nodelay(true) {
         warn_socket_option_once(&TCP_NODELAY_WARNED, &error, "TCP_NODELAY", peer);
     }
-    // Send ACKs immediately during the REALITY ClientHello / VLESS handshake
-    // instead of waiting out Linux's 40 ms delayed-ACK timer. The option is
+    // Send ACKs immediately during the TLS handshake instead of waiting out
+    // Linux's 40 ms delayed-ACK timer. The option is
     // best-effort tuning; a rejection logs once and the connection continues.
     if let Err(error) = beam_sys::socket::set_tcp_quickack(stream.as_raw_fd(), true) {
         note_socket_option_once(&TCP_QUICKACK_WARNED, &error, "TCP_QUICKACK", peer);
@@ -1260,31 +866,15 @@ fn warn_socket_option_once(
     }
 }
 
-/// Named snapshot of counters surfaced by the periodic warn-level summary.
-///
-/// Using named fields prevents positional transposition between `MetricsSnapshot`
-/// and the `tracing::warn!` fields. Only counters that report genuine capacity
-/// pressure belong here. A splice descriptor duplication error is not pressure
-/// and stays in the info-level counter line, so a steady per-connection fd
-/// error cannot turn into a warning on every sampling interval.
+/// Named snapshot of admission counters surfaced by the periodic warn-level
+/// summary. Using named fields prevents positional transposition between
+/// `MetricsSnapshot` and the `tracing::warn!` fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct PressureCounters {
     preauth_rejected: u64,
     preauth_rejected_global: u64,
     preauth_rejected_per_ip: u64,
-    cover_limited: u64,
-    cover_limited_global: u64,
-    cover_limited_per_ip: u64,
     connection_limited: u64,
-    xudp_rejected_per_stream: u64,
-    xudp_rejected_global: u64,
-    xudp_end_dropped: u64,
-    xudp_replies_dropped: u64,
-    xudp_send_dropped: u64,
-    replay_rejected: u64,
-    replay_cache_full: u64,
-    xudp_resolution_rejected: u64,
-    splice_permit_exhausted: u64,
 }
 
 impl PressureCounters {
@@ -1293,19 +883,7 @@ impl PressureCounters {
             preauth_rejected: snapshot.preauth_rejected,
             preauth_rejected_global: snapshot.preauth_rejected_global,
             preauth_rejected_per_ip: snapshot.preauth_rejected_per_ip,
-            cover_limited: snapshot.cover_limited,
-            cover_limited_global: snapshot.cover_limited_global,
-            cover_limited_per_ip: snapshot.cover_limited_per_ip,
             connection_limited: snapshot.connection_limited,
-            xudp_rejected_per_stream: snapshot.xudp_rejected_per_stream,
-            xudp_rejected_global: snapshot.xudp_rejected_global,
-            xudp_end_dropped: snapshot.xudp_end_dropped,
-            xudp_replies_dropped: snapshot.xudp_replies_dropped,
-            xudp_send_dropped: snapshot.xudp_send_dropped,
-            replay_rejected: snapshot.replay_rejected,
-            replay_cache_full: snapshot.replay_cache_full,
-            xudp_resolution_rejected: snapshot.xudp_resolution_rejected,
-            splice_permit_exhausted: snapshot.splice_permit_exhausted,
         }
     }
 
@@ -1320,58 +898,22 @@ impl PressureCounters {
             preauth_rejected_per_ip: self
                 .preauth_rejected_per_ip
                 .saturating_sub(previous.preauth_rejected_per_ip),
-            cover_limited: self.cover_limited.saturating_sub(previous.cover_limited),
-            cover_limited_global: self
-                .cover_limited_global
-                .saturating_sub(previous.cover_limited_global),
-            cover_limited_per_ip: self
-                .cover_limited_per_ip
-                .saturating_sub(previous.cover_limited_per_ip),
             connection_limited: self
                 .connection_limited
                 .saturating_sub(previous.connection_limited),
-            xudp_rejected_per_stream: self
-                .xudp_rejected_per_stream
-                .saturating_sub(previous.xudp_rejected_per_stream),
-            xudp_rejected_global: self
-                .xudp_rejected_global
-                .saturating_sub(previous.xudp_rejected_global),
-            xudp_end_dropped: self
-                .xudp_end_dropped
-                .saturating_sub(previous.xudp_end_dropped),
-            xudp_replies_dropped: self
-                .xudp_replies_dropped
-                .saturating_sub(previous.xudp_replies_dropped),
-            xudp_send_dropped: self
-                .xudp_send_dropped
-                .saturating_sub(previous.xudp_send_dropped),
-            replay_rejected: self
-                .replay_rejected
-                .saturating_sub(previous.replay_rejected),
-            replay_cache_full: self
-                .replay_cache_full
-                .saturating_sub(previous.replay_cache_full),
-            xudp_resolution_rejected: self
-                .xudp_resolution_rejected
-                .saturating_sub(previous.xudp_resolution_rejected),
-            splice_permit_exhausted: self
-                .splice_permit_exhausted
-                .saturating_sub(previous.splice_permit_exhausted),
         }
     }
 }
 
 /// Emits the periodic warn-level summary for counter deltas and gauges.
 ///
-/// The full counter line is info-only, so without this a DNS burst, replay
-/// pressure, or splice permit exhaustion could happen without any journal entry
-/// an operator sees at the default `warn` level. The caller runs this from the
-/// 60 s metrics tick and only when a pressure counter changed, so a recurring
-/// condition cannot add more than one warning per tick.
+/// The full counter line is info-only, so without this admission pressure
+/// could happen without any journal entry an operator sees at the default
+/// `warn` level. The caller runs this from the 60 s metrics tick and only when
+/// a pressure counter changed, so a recurring condition cannot add more than
+/// one warning per tick.
 fn emit_pressure_warning(
     delta: PressureCounters,
-    replay: beam_core::tls::ReplayStats,
-    xudp_high_water: usize,
     preauth_active: usize,
     authenticated_active: usize,
 ) {
@@ -1379,23 +921,7 @@ fn emit_pressure_warning(
         preauth_rejected = delta.preauth_rejected,
         preauth_rejected_global = delta.preauth_rejected_global,
         preauth_rejected_per_ip = delta.preauth_rejected_per_ip,
-        cover_limited = delta.cover_limited,
-        cover_limited_global = delta.cover_limited_global,
-        cover_limited_per_ip = delta.cover_limited_per_ip,
         connection_limited = delta.connection_limited,
-        xudp_rejected_per_stream = delta.xudp_rejected_per_stream,
-        xudp_rejected_global = delta.xudp_rejected_global,
-        xudp_end_dropped = delta.xudp_end_dropped,
-        xudp_replies_dropped = delta.xudp_replies_dropped,
-        xudp_send_dropped = delta.xudp_send_dropped,
-        replay_rejected = delta.replay_rejected,
-        replay_cache_full = delta.replay_cache_full,
-        xudp_resolution_rejected = delta.xudp_resolution_rejected,
-        splice_permit_exhausted = delta.splice_permit_exhausted,
-        replay_cache_entries_snapshot = replay.entries,
-        replay_in_flight_snapshot = replay.in_flight,
-        replay_capacity = replay.capacity,
-        xudp_high_water,
         preauth_active,
         authenticated_active,
         "runtime pressure counters increased"
@@ -1711,69 +1237,6 @@ fn build_v2_server_config(
     Ok(cfg)
 }
 
-fn build_tls_config(config: &Config) -> anyhow::Result<TlsServerConfig> {
-    let (server, user, reality) = config.v1().context("v1 runtime configuration is absent")?;
-    let destination = &reality.dest;
-    let address = match destination.host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => Address::Ipv4(address),
-        Ok(IpAddr::V6(address)) => Address::Ipv6(address),
-        Err(_) => Address::Domain(destination.host.clone()),
-    };
-    let cover = NetLocation {
-        address,
-        port: destination.port,
-    };
-    let user_id = *user.id.as_bytes();
-
-    let udp_io = udp_io_timeout(config.limits.idle_timeout_ms);
-    tracing::info!(udp_io_timeout = ?udp_io, "independent UDP I/O deadline");
-    let max_sessions = usize::try_from(config.limits.max_udp_destinations)
-        .unwrap_or(usize::MAX)
-        .clamp(1, usize::from(u16::MAX) + 1);
-    let xudp = XudpConfig {
-        max_sessions,
-        session_idle_timeout: udp_idle_clock(config.limits.idle_timeout_ms),
-        io_timeout: udp_io,
-        // A single HTTP/3 body can arrive as hundreds of UDP datagrams while
-        // the outer TCP stream drains. Keep a larger bounded reply queue so a
-        // short client-side pause does not turn into QUIC packet loss.
-        max_queued_replies: 512,
-        udp_recv_buffer: usize::try_from(config.limits.xudp_recv_buffer_bytes)
-            .unwrap_or(usize::MAX)
-            .clamp(16 * 1024, 4 * 1024 * 1024),
-        ..XudpConfig::default()
-    };
-    xudp.validate().context("invalid XUDP limits")?;
-
-    let tls = TlsServerConfig::new(
-        *reality.private_key,
-        reality.short_ids.clone(),
-        reality.server_names.clone(),
-        [0, 0, 0],
-        [255, 255, 255],
-        Some(REALITY_TIMESTAMP_WINDOW),
-        cover,
-        Duration::from_millis(config.limits.handshake_timeout_ms),
-        TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
-        user_id,
-    )
-    .context("failed to build the TLS server configuration")?;
-    let metrics = tls.metrics();
-
-    let tls = tls
-        .with_replay_capacity(replay_capacity(config.limits.max_connections))
-        .with_xudp(xudp)
-        .with_xudp_limiter(
-            XudpSessionLimiter::new(
-                usize::try_from(config.limits.max_xudp_sessions).unwrap_or(usize::MAX),
-            )
-            .with_metrics(metrics),
-        )
-        .with_relay_idle_timeout(Duration::from_millis(config.limits.idle_timeout_ms))
-        .with_allow_private_egress(server.allow_private_egress);
-    Ok(tls)
-}
-
 /// Outcome of resolving the logging filter from `[log] level` and `RUST_LOG`.
 #[derive(Debug, PartialEq, Eq)]
 enum LogFilterNotice {
@@ -1864,18 +1327,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generate_rejects_server_only_options() {
+    fn generate_v2_rejects_server_only_options() {
         assert!(
-            Cli::try_parse_from([
-                "beam",
-                "--check",
-                "generate",
-                "--host",
-                "127.0.0.1",
-                "--sni",
-                "whatsapp.net",
-            ])
-            .is_err(),
+            Cli::try_parse_from(["beam", "--check", "generate-v2", "--host", "127.0.0.1",])
+                .is_err(),
             "--check must not silently generate a private key"
         );
         assert!(
@@ -1883,6 +1338,16 @@ mod tests {
                 "beam",
                 "--config",
                 "config.toml",
+                "generate-v2",
+                "--host",
+                "127.0.0.1",
+            ])
+            .is_err(),
+            "generate-v2 reads no config file"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "beam",
                 "generate",
                 "--host",
                 "127.0.0.1",
@@ -1890,7 +1355,7 @@ mod tests {
                 "whatsapp.net",
             ])
             .is_err(),
-            "generate reads no config file"
+            "v1 generate must be removed"
         );
     }
 
@@ -1919,160 +1384,19 @@ mod tests {
         assert_eq!(loose_config_mode(0o100_600), None);
     }
 
-    fn valid_test_config() -> Config {
+    fn valid_v2_config() -> Config {
         Config::from_toml_str(
             r#"
-[server]
-listen = "127.0.0.1:443"
-
-[user]
-id = "1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c"
-flow = "xtls-rprx-vision"
-
-[reality]
-private_key = "ERERERERERERERERERERERERERERERERERERERERERE"
-short_ids = ["deadbeefcafebabe"]
-server_names = ["whatsapp.net"]
-dest = "whatsapp.net:443"
-
 [log]
 level = "warn"
 
 [limits]
 max_connections = 1024
-max_udp_destinations = 2048
+max_preauth_per_ip = 128
+listen_backlog = 1024
+shutdown_drain_ms = 2000
 handshake_timeout_ms = 60000
 idle_timeout_ms = 300000
-"#,
-        )
-        .expect("test config must be valid")
-    }
-
-    fn sample_config() -> Config {
-        let mut config = valid_test_config();
-        config.user.as_mut().expect("v1 user").id =
-            "00000000-0000-0000-0000-000000000000".parse().unwrap();
-        let reality = config.reality.as_mut().expect("v1 reality");
-        reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
-        reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
-        config
-    }
-
-    #[test]
-    fn sample_identity_fields_name_the_published_placeholders() {
-        let replaced_id = "1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c".parse().unwrap();
-
-        assert_eq!(
-            sample_identity_fields(&sample_config()),
-            vec![
-                "user.id".to_owned(),
-                "reality.private_key".to_owned(),
-                "reality.short_ids[0]".to_owned()
-            ]
-        );
-
-        // A partly replaced identity must still name every leftover field.
-        let mut only_user = sample_config();
-        let reality = only_user.reality.as_mut().expect("v1 reality");
-        reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
-        reality.short_ids = vec!["deadbeef".to_owned()];
-        assert_eq!(
-            sample_identity_fields(&only_user),
-            vec!["user.id".to_owned()]
-        );
-
-        let mut only_key = sample_config();
-        only_key.user.as_mut().expect("v1 user").id = replaced_id;
-        only_key.reality.as_mut().expect("v1 reality").short_ids = vec!["deadbeef".to_owned()];
-        assert_eq!(
-            sample_identity_fields(&only_key),
-            vec!["reality.private_key".to_owned()]
-        );
-
-        // The validator accepts uppercase short IDs, so the sample match must
-        // not depend on the stored case, and the report must carry the slot.
-        let mut later_slot = sample_config();
-        later_slot.user.as_mut().expect("v1 user").id = replaced_id;
-        let reality = later_slot.reality.as_mut().expect("v1 reality");
-        reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
-        reality.short_ids = vec!["deadbeef".to_owned(), "0123456789ABCDEF".to_owned()];
-        assert_eq!(
-            sample_identity_fields(&later_slot),
-            vec!["reality.short_ids[1]".to_owned()]
-        );
-
-        let mut replaced = sample_config();
-        replaced.user.as_mut().expect("v1 user").id = replaced_id;
-        let reality = replaced.reality.as_mut().expect("v1 reality");
-        reality.private_key = zeroize::Zeroizing::new([0x11; 32]);
-        reality.short_ids = vec!["deadbeef".to_owned()];
-        assert!(sample_identity_fields(&replaced).is_empty());
-    }
-
-    #[test]
-    fn reject_sample_identity_fails_closed_without_leaking_values() {
-        assert!(reject_sample_identity(&valid_test_config()).is_ok());
-
-        let mut config = valid_test_config();
-        config.user.as_mut().expect("v1 user").id =
-            "00000000-0000-0000-0000-000000000000".parse().unwrap();
-        let reality = config.reality.as_mut().expect("v1 reality");
-        reality.private_key = zeroize::Zeroizing::new(SAMPLE_PRIVATE_KEY);
-        reality.short_ids = vec![SAMPLE_SHORT_ID.to_owned()];
-        let error = reject_sample_identity(&config)
-            .expect_err("sample identity must fail startup")
-            .to_string();
-        for field in ["user.id", "reality.private_key", "reality.short_ids[0]"] {
-            assert!(error.contains(field), "{field} missing from {error}");
-        }
-        for secret in [
-            "00000000-0000-0000-0000-000000000000",
-            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
-            "0123456789abcdef",
-        ] {
-            assert!(!error.contains(secret), "secret value in {error}");
-        }
-    }
-
-    #[test]
-    fn sample_identity_detection_matches_effective_x25519_key() {
-        let mut config = valid_test_config();
-        // All 32 encodings differ only in bits discarded by X25519 clamping.
-        for low in 0..8 {
-            for high in 0..4 {
-                let reality = config.reality.as_mut().expect("v1 reality");
-                *reality.private_key = SAMPLE_PRIVATE_KEY;
-                reality.private_key[0] = (SAMPLE_PRIVATE_KEY[0] & 0xf8) | low;
-                reality.private_key[31] = (SAMPLE_PRIVATE_KEY[31] & 0x3f) | (high << 6);
-                assert_eq!(sample_identity_fields(&config), vec!["reality.private_key"]);
-            }
-        }
-        // Changing any effective bit must no longer identify the sample key.
-        for index in 0..32 {
-            for bit in 0..8 {
-                if (index == 0 && bit < 3) || (index == 31 && bit >= 6) {
-                    continue;
-                }
-                let reality = config.reality.as_mut().expect("v1 reality");
-                *reality.private_key = SAMPLE_PRIVATE_KEY;
-                reality.private_key[index] ^= 1 << bit;
-                assert!(sample_identity_fields(&config).is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn v2_only_config_has_no_v1_sample_identity_fields() {
-        let config = Config::from_toml_str(
-            r#"
-[log]
-level = "warn"
-
-[limits]
-max_connections = 64
-max_udp_destinations = 64
-handshake_timeout_ms = 5000
-idle_timeout_ms = 10000
 
 [v2]
 listen = "127.0.0.1:8443"
@@ -2082,9 +1406,39 @@ name = "phone"
 key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
 "#,
         )
-        .expect("v2-only config must validate");
-        assert!(sample_identity_fields(&config).is_empty());
-        assert!(reject_sample_identity(&config).is_ok());
+        .expect("test config must be valid")
+    }
+
+    #[test]
+    fn v2_config_rejects_weak_key_without_leaking_it() {
+        let error = Config::from_toml_str(
+            r#"
+[log]
+level = "warn"
+
+[limits]
+max_connections = 64
+max_preauth_per_ip = 16
+listen_backlog = 128
+shutdown_drain_ms = 1000
+handshake_timeout_ms = 5000
+idle_timeout_ms = 10000
+
+[v2]
+listen = "127.0.0.1:8443"
+
+[[v2.users]]
+name = "phone"
+key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+"#,
+        )
+        .expect_err("weak key must fail closed")
+        .to_string();
+        assert!(error.contains("all-zero or all-same-byte"), "{error}");
+        assert!(
+            !error.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            "secret key in error: {error}"
+        );
     }
 
     #[test]
@@ -2220,19 +1574,6 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         assert!(matches!(notice, LogFilterNotice::InvalidFallback(_)));
     }
 
-    #[test]
-    fn effective_xudp_per_mux_limit_identifies_binding_key() {
-        assert_eq!(
-            effective_xudp_per_mux_limit(256, 2048),
-            (128, "max_xudp_sessions")
-        );
-        assert_eq!(
-            effective_xudp_per_mux_limit(256, 64),
-            (64, "max_udp_destinations")
-        );
-        assert_eq!(effective_xudp_per_mux_limit(256, 128), (128, "both"));
-    }
-
     #[tokio::test]
     async fn bind_listener_reports_effective_ipv6_v6only_mode() {
         let required = std::env::var_os("BEAM_REQUIRE_IPV6_TESTS").is_some();
@@ -2287,30 +1628,24 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
     }
 
     #[test]
-    fn replay_capacity_bounds_the_configured_pool() {
-        assert_eq!(replay_capacity(1), REPLAY_CAPACITY_MIN);
-        assert_eq!(replay_capacity(1024), REPLAY_CAPACITY_MAX);
-        assert_eq!(replay_capacity(2000), REPLAY_CAPACITY_MAX);
-        assert_eq!(replay_capacity(64), 8192);
-        assert_eq!(replay_capacity(100), 12800);
-    }
-
-    #[test]
-    fn udp_idle_clock_is_capped_below_the_tcp_timeout() {
-        assert_eq!(udp_idle_clock(300_000), MAX_UDP_IDLE_TIMEOUT);
-        assert_eq!(udp_idle_clock(1_000), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn the_default_idle_clock_is_capped_and_tls_config_carries_egress_policy() {
-        let config = valid_test_config();
-        let tls = build_tls_config(&config).expect("the test config must build");
-        assert_eq!(tls.xudp.session_idle_timeout, MAX_UDP_IDLE_TIMEOUT);
+    fn v2_server_config_carries_egress_policy_and_timeouts() {
+        let mut config = valid_v2_config();
+        let cfg = build_v2_server_config(&config.v2, &config.limits, false)
+            .expect("the test config must build");
+        assert!(!cfg.allow_private_egress);
         assert_eq!(
-            tls.relay_idle_timeout,
+            cfg.handshake_timeout,
+            Duration::from_millis(config.limits.handshake_timeout_ms)
+        );
+        assert_eq!(
+            cfg.idle_timeout,
             Duration::from_millis(config.limits.idle_timeout_ms)
         );
-        assert!(!tls.allow_private_egress);
+
+        config.v2.allow_private_egress = true;
+        let cfg = build_v2_server_config(&config.v2, &config.limits, false)
+            .expect("egress override config must build");
+        assert!(cfg.allow_private_egress);
     }
 
     #[test]
@@ -2381,20 +1716,7 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             preauth_rejected: 3,
             preauth_rejected_global: 1,
             preauth_rejected_per_ip: 2,
-            cover_limited: 9,
-            cover_limited_global: 4,
-            cover_limited_per_ip: 5,
             connection_limited: 6,
-            xudp_rejected_per_stream: 7,
-            xudp_rejected_global: 8,
-            xudp_end_dropped: 10,
-            xudp_replies_dropped: 11,
-            xudp_send_dropped: 12,
-            replay_rejected: 14,
-            replay_cache_full: 15,
-            xudp_resolution_rejected: 16,
-            splice_permit_exhausted: 17,
-            splice_fd_error: 18,
             ..Default::default()
         };
         // Give every field a distinct delta (with totals equal to global + per_ip).
@@ -2402,20 +1724,7 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             preauth_rejected: 3 + 31,
             preauth_rejected_global: 1 + 11,
             preauth_rejected_per_ip: 2 + 20,
-            cover_limited: 9 + 43,
-            cover_limited_global: 4 + 19,
-            cover_limited_per_ip: 5 + 24,
             connection_limited: 6 + 37,
-            xudp_rejected_per_stream: 7 + 41,
-            xudp_rejected_global: 8 + 47,
-            xudp_end_dropped: 10 + 53,
-            xudp_replies_dropped: 11 + 59,
-            xudp_send_dropped: 12 + 61,
-            replay_rejected: 14 + 71,
-            replay_cache_full: 15 + 73,
-            xudp_resolution_rejected: 16 + 79,
-            splice_permit_exhausted: 17 + 83,
-            splice_fd_error: 18 + 89,
             ..Default::default()
         };
 
@@ -2429,19 +1738,7 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
                 preauth_rejected: 31,
                 preauth_rejected_global: 11,
                 preauth_rejected_per_ip: 20,
-                cover_limited: 43,
-                cover_limited_global: 19,
-                cover_limited_per_ip: 24,
                 connection_limited: 37,
-                xudp_rejected_per_stream: 41,
-                xudp_rejected_global: 47,
-                xudp_end_dropped: 53,
-                xudp_replies_dropped: 59,
-                xudp_send_dropped: 61,
-                replay_rejected: 71,
-                replay_cache_full: 73,
-                xudp_resolution_rejected: 79,
-                splice_permit_exhausted: 83,
             }
         );
 
@@ -2455,13 +1752,8 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             .with_ansi(false)
             .with_writer(make_writer)
             .finish();
-        let replay = beam_core::tls::ReplayStats {
-            entries: 89,
-            in_flight: 97,
-            capacity: 4096,
-        };
         tracing::subscriber::with_default(subscriber, || {
-            emit_pressure_warning(delta, replay, 101, 103, 107);
+            emit_pressure_warning(delta, 103, 107);
         });
 
         let rendered = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
@@ -2470,23 +1762,7 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             "preauth_rejected=31",
             "preauth_rejected_global=11",
             "preauth_rejected_per_ip=20",
-            "cover_limited=43",
-            "cover_limited_global=19",
-            "cover_limited_per_ip=24",
             "connection_limited=37",
-            "xudp_rejected_per_stream=41",
-            "xudp_rejected_global=47",
-            "xudp_end_dropped=53",
-            "xudp_replies_dropped=59",
-            "xudp_send_dropped=61",
-            "replay_rejected=71",
-            "replay_cache_full=73",
-            "xudp_resolution_rejected=79",
-            "splice_permit_exhausted=83",
-            "replay_cache_entries_snapshot=89",
-            "replay_in_flight_snapshot=97",
-            "replay_capacity=4096",
-            "xudp_high_water=101",
             "preauth_active=103",
             "authenticated_active=107",
         ] {
@@ -2495,23 +1771,8 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
                 "missing `{expected}` in pressure warning: {rendered}"
             );
         }
-        assert!(
-            !rendered.contains("splice_fd_error"),
-            "a descriptor duplication error is not pressure: {rendered}"
-        );
-
-        // A fallback caused by a descriptor duplication error, or the combined
-        // total, must not change the pressure snapshot at all.
-        let fd_error_only = beam_core::metrics::MetricsSnapshot {
-            splice_fd_error: 999,
-            splice_fallback: 999,
-            ..current
-        };
-        assert_eq!(
-            PressureCounters::from_snapshot(&fd_error_only),
-            PressureCounters::from_snapshot(&current),
-            "splice descriptor errors are not capacity pressure"
-        );
+        assert!(!rendered.contains("xudp"), "{rendered}");
+        assert!(!rendered.contains("replay"), "{rendered}");
     }
 
     #[test]
@@ -2545,22 +1806,6 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
     }
 
     #[test]
-    fn cover_ceiling_is_the_smaller_of_the_preauth_and_cover_caps() {
-        // Shipped defaults (max_connections 1024, max_preauth_per_ip 128) leave
-        // the cover cap as the binding limit.
-        assert_eq!(cover_ceiling(preauth_limits(1024, 128).1), 32);
-        // A configured per-source pre-auth cap below the cover cap is the
-        // observable ceiling: those probes are dropped before the ClientHello.
-        assert_eq!(cover_ceiling(preauth_limits(1024, 16).1), 16);
-        // A small connection pool lowers it through the pre-auth slot clamp.
-        assert_eq!(cover_ceiling(preauth_limits(16, 128).1), 16);
-        assert_eq!(cover_ceiling(preauth_limits(64, 100).1), 32);
-        // Equal caps agree, and nothing can raise the ceiling above the cap.
-        assert_eq!(cover_ceiling(preauth_limits(32, 128).1), 32);
-        assert_eq!(cover_ceiling(4_096), 32);
-    }
-
-    #[test]
     fn resolve_pipe_pages_soft_distinguishes_sysctl_from_fallback() {
         assert_eq!(resolve_pipe_pages_soft(Some(32_768)), (32_768, "sysctl"));
         assert_eq!(
@@ -2577,10 +1822,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
 
     #[test]
     fn idle_trim_due_only_when_all_counts_are_zero() {
-        assert!(idle_trim_due(0, 0, 0));
-        assert!(!idle_trim_due(1, 0, 0));
-        assert!(!idle_trim_due(0, 1, 0));
-        assert!(!idle_trim_due(0, 0, 1));
+        assert!(idle_trim_due(0, 0));
+        assert!(!idle_trim_due(1, 0));
+        assert!(!idle_trim_due(0, 1));
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -2600,7 +1844,6 @@ level = "warn"
 
 [limits]
 max_connections = 64
-max_udp_destinations = 64
 handshake_timeout_ms = 5000
 idle_timeout_ms = 10000
 
@@ -2616,12 +1859,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         let cert_path = dir.join("cert.der");
         let key_path = dir.join("key.der");
         let mut config = config;
-        {
-            let v2 = config.v2.as_mut().expect("v2 section");
-            v2.cert_path = Some(cert_path.to_string_lossy().into_owned());
-            v2.key_path = Some(key_path.to_string_lossy().into_owned());
-        }
-        let v2 = config.v2.as_ref().expect("v2 section");
+        config.v2.cert_path = Some(cert_path.to_string_lossy().into_owned());
+        config.v2.key_path = Some(key_path.to_string_lossy().into_owned());
+        let v2 = &config.v2;
         build_v2_server_config(v2, &config.limits, false)
             .expect("missing persistent files are validated without writing");
         assert!(!cert_path.exists());
@@ -2646,12 +1886,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         let same_path = dir.join("shared.der");
         let same = same_path.to_string_lossy().into_owned();
         let mut equal_config = config.clone();
-        {
-            let v2 = equal_config.v2.as_mut().expect("v2 section");
-            v2.cert_path = Some(same.clone());
-            v2.key_path = Some(same);
-        }
-        let v2 = equal_config.v2.as_ref().expect("v2 section");
+        equal_config.v2.cert_path = Some(same.clone());
+        equal_config.v2.key_path = Some(same);
+        let v2 = &equal_config.v2;
         assert!(build_v2_server_config(v2, &equal_config.limits, false).is_err());
         assert!(build_v2_server_config(v2, &equal_config.limits, true).is_err());
         assert!(!same_path.exists());
@@ -2660,12 +1897,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
         let distinct_cert = dir.join("distinct-cert.der");
         let distinct_key = dir.join("distinct-key.der");
         let mut distinct_config = config.clone();
-        {
-            let v2 = distinct_config.v2.as_mut().expect("v2 section");
-            v2.cert_path = Some(distinct_cert.to_string_lossy().into_owned());
-            v2.key_path = Some(distinct_key.to_string_lossy().into_owned());
-        }
-        let v2 = distinct_config.v2.as_ref().expect("v2 section");
+        distinct_config.v2.cert_path = Some(distinct_cert.to_string_lossy().into_owned());
+        distinct_config.v2.key_path = Some(distinct_key.to_string_lossy().into_owned());
+        let v2 = &distinct_config.v2;
         build_v2_server_config(v2, &distinct_config.limits, false)
             .expect("distinct missing paths must validate");
         assert!(!distinct_cert.exists() && !distinct_key.exists());
@@ -2677,12 +1911,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             let link = dir.join("symlink-cert.der");
             symlink(&target, &link).expect("create dangling symlink");
             let mut symlink_config = config.clone();
-            {
-                let v2 = symlink_config.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(link.to_string_lossy().into_owned());
-                v2.key_path = Some(target.to_string_lossy().into_owned());
-            }
-            let v2 = symlink_config.v2.as_ref().expect("v2 section");
+            symlink_config.v2.cert_path = Some(link.to_string_lossy().into_owned());
+            symlink_config.v2.key_path = Some(target.to_string_lossy().into_owned());
+            let v2 = &symlink_config.v2;
             let err = match build_v2_server_config(v2, &symlink_config.limits, false) {
                 Ok(_) => panic!("symlink alias must fail"),
                 Err(err) => err,
@@ -2695,12 +1926,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             std::fs::write(&hard_a, b"x").expect("write hardlink source");
             std::fs::hard_link(&hard_a, &hard_b).expect("create hardlink");
             let mut hard_config = config.clone();
-            {
-                let v2 = hard_config.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(hard_a.to_string_lossy().into_owned());
-                v2.key_path = Some(hard_b.to_string_lossy().into_owned());
-            }
-            let v2 = hard_config.v2.as_ref().expect("v2 section");
+            hard_config.v2.cert_path = Some(hard_a.to_string_lossy().into_owned());
+            hard_config.v2.key_path = Some(hard_b.to_string_lossy().into_owned());
+            let v2 = &hard_config.v2;
             let err = match build_v2_server_config(v2, &hard_config.limits, false) {
                 Ok(_) => panic!("hardlink alias must fail"),
                 Err(err) => err,
@@ -2714,12 +1942,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             symlink(&dangle_target, &dangle_link).expect("create dangling symlink");
             let other_missing = dir.join("other-missing.der");
             let mut dangle_config = config.clone();
-            {
-                let v2 = dangle_config.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(dangle_link.to_string_lossy().into_owned());
-                v2.key_path = Some(other_missing.to_string_lossy().into_owned());
-            }
-            let v2 = dangle_config.v2.as_ref().expect("v2 section");
+            dangle_config.v2.cert_path = Some(dangle_link.to_string_lossy().into_owned());
+            dangle_config.v2.key_path = Some(other_missing.to_string_lossy().into_owned());
+            let v2 = &dangle_config.v2;
             let err = match build_v2_server_config(v2, &dangle_config.limits, false) {
                 Ok(_) => panic!("distinct dangling symlink must fail check"),
                 Err(err) => err,
@@ -2733,12 +1958,10 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             let mid_link = dir.join("mid-link");
             symlink(&mid_target, &mid_link).expect("create intermediate dangling symlink");
             let mut mid_config = config.clone();
-            {
-                let v2 = mid_config.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(mid_link.join("cert.der").to_string_lossy().into_owned());
-                v2.key_path = Some(other_missing.to_string_lossy().into_owned());
-            }
-            let v2 = mid_config.v2.as_ref().expect("v2 section");
+            mid_config.v2.cert_path =
+                Some(mid_link.join("cert.der").to_string_lossy().into_owned());
+            mid_config.v2.key_path = Some(other_missing.to_string_lossy().into_owned());
+            let v2 = &mid_config.v2;
             let err = match build_v2_server_config(v2, &mid_config.limits, false) {
                 Ok(_) => panic!("intermediate dangling symlink must fail check"),
                 Err(err) => err,
@@ -2757,23 +1980,17 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             let root_x = dir.join("x.der");
             let deep_x = deep.join("x.der");
             let mut distinct_dotdot = config.clone();
-            {
-                let v2 = distinct_dotdot.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(via_link.to_string_lossy().into_owned());
-                v2.key_path = Some(root_x.to_string_lossy().into_owned());
-            }
-            let v2 = distinct_dotdot.v2.as_ref().expect("v2 section");
+            distinct_dotdot.v2.cert_path = Some(via_link.to_string_lossy().into_owned());
+            distinct_dotdot.v2.key_path = Some(root_x.to_string_lossy().into_owned());
+            let v2 = &distinct_dotdot.v2;
             build_v2_server_config(v2, &distinct_dotdot.limits, false)
                 .expect("symlink/.. path differs from root x");
             assert!(!via_link.exists() && !root_x.exists() && !deep_x.exists());
 
             let mut same_dotdot = config.clone();
-            {
-                let v2 = same_dotdot.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(via_link.to_string_lossy().into_owned());
-                v2.key_path = Some(deep_x.to_string_lossy().into_owned());
-            }
-            let v2 = same_dotdot.v2.as_ref().expect("v2 section");
+            same_dotdot.v2.cert_path = Some(via_link.to_string_lossy().into_owned());
+            same_dotdot.v2.key_path = Some(deep_x.to_string_lossy().into_owned());
+            let v2 = &same_dotdot.v2;
             let err = match build_v2_server_config(v2, &same_dotdot.limits, false) {
                 Ok(_) => panic!("symlink/.. alias must fail"),
                 Err(err) => err,
@@ -2784,12 +2001,9 @@ key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8"
             let missing_via_link = link.join("missing").join("cert.der");
             let missing_via_real = real.join("missing").join("cert.der");
             let mut missing_alias = config.clone();
-            {
-                let v2 = missing_alias.v2.as_mut().expect("v2 section");
-                v2.cert_path = Some(missing_via_link.to_string_lossy().into_owned());
-                v2.key_path = Some(missing_via_real.to_string_lossy().into_owned());
-            }
-            let v2 = missing_alias.v2.as_ref().expect("v2 section");
+            missing_alias.v2.cert_path = Some(missing_via_link.to_string_lossy().into_owned());
+            missing_alias.v2.key_path = Some(missing_via_real.to_string_lossy().into_owned());
+            let v2 = &missing_alias.v2;
             let err = match build_v2_server_config(v2, &missing_alias.limits, false) {
                 Ok(_) => panic!("missing symlink ancestor alias must fail"),
                 Err(err) => err,

@@ -4,22 +4,17 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// Non-sample placeholder identity values for CLI tests that exercise
-/// unrelated `--check` behavior. Not real credentials.
-const TEST_UUID: &str = "11111111-2222-3333-4444-555555555555";
-const TEST_PRIVATE_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
-const TEST_SHORT_ID: &str = "fedcba9876543210";
+const WEAK_SAMPLE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const VALID_TEST_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8";
 
 fn valid_example_config() -> String {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-    std::fs::read_to_string(example)
-        .unwrap()
-        .replace("00000000-0000-0000-0000-000000000000", TEST_UUID)
-        .replace(
-            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
-            TEST_PRIVATE_KEY,
-        )
-        .replace("0123456789abcdef", TEST_SHORT_ID)
+    let config = std::fs::read_to_string(example).unwrap();
+    assert!(
+        config.contains(WEAK_SAMPLE_KEY),
+        "config.example.toml no longer contains the weak sample key"
+    );
+    config.replace(WEAK_SAMPLE_KEY, VALID_TEST_KEY)
 }
 
 fn v2_only_config(listen: &str) -> String {
@@ -27,10 +22,7 @@ fn v2_only_config(listen: &str) -> String {
         "[log]\nlevel = \"warn\"\n\n\
          [limits]\n\
          max_connections = 64\n\
-         max_udp_destinations = 64\n\
          max_preauth_per_ip = 16\n\
-         max_xudp_sessions = 64\n\
-         xudp_recv_buffer_bytes = 65536\n\
          listen_backlog = 128\n\
          shutdown_drain_ms = 1000\n\
          handshake_timeout_ms = 5000\n\
@@ -95,10 +87,10 @@ fn check_reports_stdout_failure_without_panicking() {
     );
 }
 
-/// The published sample identity must be rejected fail-closed in `--check`
-/// output without printing secret values.
+/// The shipped example holds a weak sample v2 key; `--check` must reject it
+/// fail-closed without printing the key, while a valid replacement passes.
 #[test]
-fn check_rejects_the_sample_identity_without_printing_it() {
+fn check_rejects_the_shipped_weak_v2_key_without_printing_it() {
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
     for level in ["error", "off"] {
         let output = Command::new(env!("CARGO_BIN_EXE_beam"))
@@ -111,27 +103,38 @@ fn check_rejects_the_sample_identity_without_printing_it() {
         assert_eq!(output.status.code(), Some(1), "{level}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stderr.contains("sample identity"), "{level}: {stderr}");
-        assert!(stderr.contains("user.id"), "{level}: {stderr}");
+        assert!(
+            stderr.contains("all-zero or all-same-byte"),
+            "{level}: {stderr}"
+        );
+        assert!(stderr.contains("v2.users"), "{level}: {stderr}");
         assert!(
             !stdout.contains("configuration is valid"),
             "{level}: {stdout}"
         );
-        for secret in [
-            "00000000-0000-0000-0000-000000000000",
-            "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
-            "0123456789abcdef",
-        ] {
-            assert!(
-                !stderr.contains(secret),
-                "{level}: secret value in stderr: {stderr}"
-            );
-            assert!(
-                !stdout.contains(secret),
-                "{level}: secret value in stdout: {stdout}"
-            );
-        }
+        assert!(!stderr.contains(WEAK_SAMPLE_KEY), "{level}: {stderr}");
+        assert!(!stdout.contains(WEAK_SAMPLE_KEY), "{level}: {stdout}");
     }
+
+    let valid_path = write_temp_config("weak-replaced", &valid_example_config(), 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&valid_path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&valid_path);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("configuration is valid"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "v2 listener: 0.0.0.0:443 (sni=whatsapp.net, users=1, replay_window_secs=60, allow_private_egress=false, not bound)"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(VALID_TEST_KEY), "{stdout}");
+    assert!(!stderr.contains(VALID_TEST_KEY), "{stderr}");
 }
 
 /// A failed stderr write must not turn a valid check into a failure.
@@ -206,10 +209,10 @@ fn check_scopes_the_permission_warning_to_mode_bits() {
     }
 }
 
-/// A direct start must reject the published sample identity before binding.
+/// Startup must reject the shipped weak v2 key before binding, without
+/// printing the key on stdout or stderr.
 #[test]
-fn startup_rejects_the_sample_identity() {
-    use std::io::Read;
+fn startup_rejects_the_shipped_weak_v2_key() {
     use std::net::TcpListener;
 
     let occupied = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
@@ -223,13 +226,13 @@ fn startup_rejects_the_sample_identity() {
         config.contains(&format!("listen = \"127.0.0.1:{port}\"")),
         "the example config no longer holds the expected `listen` line"
     );
-    let path = write_temp_config("startup-sample", &config, 0o600);
+    let path = write_temp_config("startup-weak-key", &config, 0o600);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_beam"))
         .arg("--config")
         .arg(&path)
         .env("RUST_LOG", "off")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn beam");
@@ -237,128 +240,19 @@ fn startup_rejects_the_sample_identity() {
     if status.is_none() {
         let _ = child.kill();
     }
-    child.wait().expect("reap beam");
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    let output = child.wait_with_output().expect("wait beam");
     std::fs::remove_file(&path).unwrap();
 
-    let status = status.expect("startup must reject sample identity before serving");
-    assert_eq!(status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("sample identity"), "{stderr}");
-    assert!(stderr.contains("user.id"), "{stderr}");
-    assert!(!stderr.contains("failed to bind"), "{stderr}");
-    for secret in [
-        "00000000-0000-0000-0000-000000000000",
-        "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
-        "0123456789abcdef",
-    ] {
-        assert!(!stderr.contains(secret), "secret value in stderr: {stderr}");
-    }
-}
-
-/// One `key = "value"` line from `beam generate` output.
-fn generated_line<'a>(identity: &'a str, prefix: &str) -> &'a str {
-    identity
-        .lines()
-        .find(|line| line.starts_with(prefix))
-        .unwrap_or_else(|| panic!("generated identity has no `{prefix}` line"))
-}
-
-/// A generated identity must pass `--check` (while the published sample identity is rejected).
-#[test]
-fn check_accepts_a_generated_identity() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let generated = Command::new(env!("CARGO_BIN_EXE_beam"))
-        .args(["generate", "--host", "example.com", "--sni", "example.com"])
-        .output()
-        .unwrap();
-    assert!(generated.status.success(), "{generated:?}");
-    let identity = String::from_utf8_lossy(&generated.stdout);
-    // The fragment must point at a cover destination that serves the SNI,
-    // because the sample dest is only valid for the sample name.
-    assert!(
-        identity.contains("# Cover: set reality.dest")
-            && identity.contains("example.com (for example \"example.com:443\")"),
-        "generated output has no matching cover instruction: {identity}"
-    );
-    assert!(
-        !identity.contains("whatsapp.net"),
-        "generated output kept the sample cover name: {identity}"
-    );
-
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml");
-    let sample = std::fs::read_to_string(example).unwrap();
-    let config = sample
-        .replace(
-            "id = \"00000000-0000-0000-0000-000000000000\"",
-            generated_line(&identity, "id = "),
-        )
-        .replace(
-            "private_key = \"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\"",
-            generated_line(&identity, "private_key = "),
-        )
-        .replace(
-            "short_ids = [\"0123456789abcdef\"]",
-            generated_line(&identity, "short_ids = "),
-        );
-    let path = std::env::temp_dir().join(format!("beam-generated-{}", std::process::id()));
-    std::fs::write(&path, config).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
-        .args(["--check", "--config"])
-        .arg(&path)
-        .env("RUST_LOG", "error")
-        .output()
-        .unwrap();
-    std::fs::remove_file(&path).unwrap();
-
-    assert!(output.status.success(), "{output:?}");
+    let status = status.expect("startup must reject the weak key before serving");
+    assert_eq!(status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("all-zero or all-same-byte"), "{stderr}");
+    assert!(stderr.contains("v2.users"), "{stderr}");
     assert!(!stderr.contains("sample identity"), "{stderr}");
-    let private_key = generated_line(&identity, "private_key = ")
-        .trim_start_matches("private_key = ")
-        .trim_matches('"');
-    assert!(
-        !stderr.contains(private_key),
-        "generated key in stderr: {stderr}"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("configuration is valid"),
-        "{output:?}"
-    );
-}
-
-#[test]
-fn generate_refuses_a_loose_regular_file_stdout() {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let path = std::env::temp_dir().join(format!("beam-generate-{}", std::process::id()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(&path)
-        .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_beam"))
-        .args(["generate", "--host", "example.com", "--sni", "example.com"])
-        .stdout(file)
-        .output()
-        .unwrap();
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("umask 077"));
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-    std::fs::remove_file(path).unwrap();
+    assert!(!stderr.contains("failed to bind"), "{stderr}");
+    assert!(!stdout.contains(WEAK_SAMPLE_KEY), "{stdout}");
+    assert!(!stderr.contains(WEAK_SAMPLE_KEY), "{stderr}");
 }
 
 #[test]
@@ -527,7 +421,7 @@ fn check_reports_version_unbound_listener_and_effective_preauth_cap() {
     assert!(unclamped.status.success(), "{unclamped:?}");
     let unclamped_stdout = String::from_utf8_lossy(&unclamped.stdout);
     assert!(
-        unclamped_stdout.contains(&format!("({version}; listener {listen_addr} not bound)")),
+        unclamped_stdout.contains(&format!("({version}; v2 listener {listen_addr} not bound)")),
         "missing version or unbound listener note in stdout: {unclamped_stdout}"
     );
     assert!(
@@ -730,7 +624,7 @@ fn startup_override_and_fallback_diagnostics_stay_visible() {
 }
 
 #[test]
-fn check_reports_fd_basis_xudp_per_mux_cap_and_listen_backlog() {
+fn check_reports_fd_basis_and_listen_backlog_without_v1_lines() {
     let config = write_temp_config("fd-basis", &valid_example_config(), 0o600);
     let output = Command::new(env!("CARGO_BIN_EXE_beam"))
         .args(["--check", "--config"])
@@ -746,53 +640,35 @@ fn check_reports_fd_basis_xudp_per_mux_cap_and_listen_backlog() {
         "missing fd budget basis in --check output: {stdout}"
     );
     assert!(
-        stdout.contains("effective xudp per-mux sessions: 128 (binding limit: max_xudp_sessions"),
-        "missing xudp per-mux limit in --check output: {stdout}"
-    );
-    assert!(
         stdout.contains("listen_backlog: requested 1024"),
         "missing listen_backlog line in --check output: {stdout}"
+    );
+    assert!(
+        !stdout.contains("xudp"),
+        "v1 line in check output: {stdout}"
+    );
+    assert!(
+        !stdout.contains("cover ceiling"),
+        "v1 line in check output: {stdout}"
     );
 }
 
 #[test]
-fn generate_supports_server_toml_client_link_and_warns_on_uppercase_sni() {
-    let server_only = Command::new(env!("CARGO_BIN_EXE_beam"))
-        .args([
-            "generate",
-            "--host",
-            "example.com",
-            "--sni",
-            "Example.COM",
-            "--format",
-            "server-toml",
-        ])
+fn help_describes_v2_server_and_omits_v1_generate() {
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .arg("--help")
         .output()
         .unwrap();
-    assert!(server_only.status.success(), "{server_only:?}");
-    let stdout = String::from_utf8_lossy(&server_only.stdout);
-    let stderr = String::from_utf8_lossy(&server_only.stderr);
-    assert!(stdout.contains("[user]") && stdout.contains("[reality]"));
-    assert!(stdout.contains("server_names = [\"Example.COM\"]"));
-    assert!(!stdout.contains("vless://"));
-    assert!(stderr.contains("case-sensitively"));
-
-    let link_only = Command::new(env!("CARGO_BIN_EXE_beam"))
-        .args([
-            "generate",
-            "--host",
-            "example.com",
-            "--sni",
-            "example.com",
-            "--format",
-            "client-link",
-        ])
-        .output()
-        .unwrap();
-    assert!(link_only.status.success(), "{link_only:?}");
-    let link_stdout = String::from_utf8_lossy(&link_only.stdout);
-    assert!(link_stdout.starts_with("vless://"));
-    assert!(!link_stdout.contains("[reality]"));
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("v2 server") || stdout.contains("TLS 1.3"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("generate-v2"), "{stdout}");
+    assert!(!stdout.contains("REALITY"), "{stdout}");
+    assert!(!stdout.contains("VLESS"), "{stdout}");
+    assert!(!stdout.contains("Generate a UUID"), "{stdout}");
 }
 
 #[test]
@@ -854,16 +730,12 @@ fn generate_v2_outputs_valid_toml_and_parseable_beam2_link() {
 }
 
 #[test]
-fn check_accepts_valid_v2_section_and_reports_listener() {
-    let config = format!(
-        "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n[[v2.users]]\nname = \"phone\"\nkey = \"AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8\"\n",
-        valid_example_config()
-    );
-    let config_path = write_temp_config("v2-check", &config, 0o600);
-
+fn check_accepts_valid_example_config_and_reports_v2_only_output() {
+    let config_path = write_temp_config("v2-check", &valid_example_config(), 0o600);
     let output = Command::new(env!("CARGO_BIN_EXE_beam"))
         .args(["--check", "--config"])
         .arg(&config_path)
+        .env("RUST_LOG", "error")
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&config_path);
@@ -875,23 +747,20 @@ fn check_accepts_valid_v2_section_and_reports_listener() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("v2 listener: 127.0.0.1:8443 (sni=whatsapp.net, users=1, replay_window_secs=60, allow_private_egress=false, not bound)"),
+        stdout.contains("; v2 listener 0.0.0.0:443 not bound)"),
         "unexpected --check stdout: {stdout}"
     );
-
-    // Without [v2], --check must not report a v2 listener.
-    let v1_path = write_temp_config("v1-only-check", &valid_example_config(), 0o600);
-    let v1_out = Command::new(env!("CARGO_BIN_EXE_beam"))
-        .args(["--check", "--config"])
-        .arg(&v1_path)
-        .output()
-        .unwrap();
-    let _ = std::fs::remove_file(&v1_path);
-    assert!(v1_out.status.success(), "{v1_out:?}");
     assert!(
-        !String::from_utf8_lossy(&v1_out.stdout).contains("v2 listener:"),
-        "unexpected v2 listener line in v1-only --check"
+        stdout.contains("v2 listener: 0.0.0.0:443 (sni=whatsapp.net, users=1, replay_window_secs=60, allow_private_egress=false, not bound)"),
+        "unexpected --check stdout: {stdout}"
     );
+    assert!(stdout.contains("effective fd budget basis:"), "{stdout}");
+    assert!(
+        stdout.contains("listen_backlog: requested 1024"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("xudp"), "{stdout}");
+    assert!(!stdout.contains("cover ceiling"), "{stdout}");
 }
 
 #[test]
@@ -915,18 +784,19 @@ fn check_accepts_v2_only_config_without_printing_secrets() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("configuration is valid"), "{stdout}");
     assert!(
-        stdout.contains("v2-only listener 127.0.0.1:8443 not bound"),
+        stdout.contains("; v2 listener 127.0.0.1:8443 not bound)"),
         "{stdout}"
     );
+    assert!(!stdout.contains("xudp"), "{stdout}");
+    assert!(!stdout.contains("cover ceiling"), "{stdout}");
     assert!(
         stdout.contains(
             "v2 listener: 127.0.0.1:8443 (sni=whatsapp.net, users=1, replay_window_secs=60, allow_private_egress=false, not bound)"
         ),
         "unexpected --check stdout: {stdout}"
     );
-    let key = "AQIDBAUGBwgJCgsMDQ4PEBESEhMUFRYXGBkaGxwdHh8";
-    assert!(!stdout.contains(key), "key in stdout: {stdout}");
-    assert!(!stderr.contains(key), "key in stderr: {stderr}");
+    assert!(!stdout.contains(VALID_TEST_KEY), "key in stdout: {stdout}");
+    assert!(!stderr.contains(VALID_TEST_KEY), "key in stderr: {stderr}");
 }
 
 #[test]
@@ -1015,7 +885,7 @@ fn check_v2_persistent_tls_identity_paths_validate_without_creating_files() {
 }
 
 #[test]
-fn v2_only_server_runs_without_a_v1_listener_and_shuts_down_on_sigterm() {
+fn v2_server_runs_and_shuts_down_on_sigterm() {
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
 
@@ -1102,12 +972,19 @@ fn generate_v2_round_trips_through_config_and_enforces_stdout_mode() {
         .find("# --- END BEAM V2 USER ---")
         .expect("TOML snippet end");
     let full_toml = format!(
-        "{}\n\n[v2]\nlisten = \"127.0.0.1:8443\"\n\n{}",
-        valid_example_config(),
+        "[log]\nlevel = \"warn\"\n\n\
+         [limits]\n\
+         max_connections = 64\n\
+         max_preauth_per_ip = 16\n\
+         listen_backlog = 128\n\
+         shutdown_drain_ms = 1000\n\
+         handshake_timeout_ms = 5000\n\
+         idle_timeout_ms = 10000\n\n\
+         [v2]\nlisten = \"127.0.0.1:8443\"\n\n{}",
         &out[begin..end]
     );
     let cfg = beam_core::config::Config::from_toml_str(&full_toml).expect("round-trip TOML parses");
-    let v2 = cfg.v2.expect("v2 present");
+    let v2 = cfg.v2;
     let link_line = out
         .lines()
         .find(|line| line.starts_with("beam2://"))
