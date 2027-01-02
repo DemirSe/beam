@@ -1,6 +1,6 @@
 //! End-to-end IPv4 fragment reassembly tests for the `beam-tun` engine (#260).
 //!
-//! Raw inner packets -> `MemoryTun` -> `TunEngine` -> REALITY/VLESS/XUDP ->
+//! Raw inner packets -> `MemoryTun` -> `TunEngine` -> Beam v2 UDP ->
 //! loopback UDP echo. One datagram that the sender kernel fragments at the TUN
 //! MTU must arrive as one datagram, and every reassembly bound must be enforced
 //! and counted.
@@ -11,11 +11,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use beam_core::address::{Address, NetLocation};
-use beam_core::client::BeamClientConfig;
-use beam_core::reality::RealityClientConfig;
-use beam_core::tls::server::{TlsServerConfig, handle_connection};
-use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
 use beam_tun::device::{MemoryTun, TunDevice};
 use beam_tun::packet::{
     IP_PROTO_ICMPV6, IP_PROTO_UDP, build_ipv4_udp_packet, parse_ip, parse_ipv4, parse_udp,
@@ -25,66 +20,22 @@ use beam_tun::{
     DropSnapshot, ProxyTcpStack, RoutePolicy, TcpStackConfig, TunEngineConfig, TunnelActivity,
     UdpBridgeConfig, run_tun_engine, run_tun_engine_with_activity,
 };
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-const SERVER_SECRET: [u8; 32] = [0x55; 32];
-const USER_ID: [u8; 16] = [0xbb; 16];
-const SHORT_ID_HEX: &str = "0123456789abcdef";
-const COVER_SNI: &str = "whatsapp.net";
 const SRC: Ipv4Addr = Ipv4Addr::new(172, 19, 0, 1);
 const DST: Ipv4Addr = Ipv4Addr::new(142, 250, 1, 1);
 /// Poll budget for counters that the engine updates asynchronously.
 const WAIT: Duration = Duration::from_secs(5);
 
-fn make_server_config(cover_port: u16) -> Arc<TlsServerConfig> {
-    Arc::new(
-        TlsServerConfig::new(
-            SERVER_SECRET,
-            vec![SHORT_ID_HEX.to_string()],
-            vec![COVER_SNI.to_string()],
-            [0, 0, 0],
-            [255, 255, 255],
-            Some(Duration::from_secs(300)),
-            NetLocation {
-                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
-                port: cover_port,
-            },
-            Duration::from_secs(5),
-            TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
-            USER_ID,
-        )
-        .expect("server config")
-        .with_allow_private_egress(true),
-    )
-}
-
-fn server_public_key() -> [u8; 32] {
-    let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
-        &aws_lc_rs::agreement::X25519,
-        &SERVER_SECRET,
-    )
-    .expect("test server key");
-    key.compute_public_key()
-        .expect("test server public")
-        .as_ref()
-        .try_into()
-        .expect("32-byte public key")
-}
-
-fn make_client_config(beam_addr: SocketAddr) -> BeamClientConfig {
-    let pub_key = server_public_key();
-    let reality =
-        RealityClientConfig::new(pub_key, SHORT_ID_HEX, COVER_SNI).expect("reality client cfg");
-    BeamClientConfig::new(beam_addr, reality, USER_ID)
-}
+mod common;
 
 /// Engine configuration without a reachable server: fragments never complete
 /// in the bound tests, so nothing is dialed.
 fn offline_config() -> TunEngineConfig {
     TunEngineConfig {
-        client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
+        transport: common::dummy_v2_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
         route: RoutePolicy {
             reject_quic: false,
             drop_private_destinations: false,
@@ -222,24 +173,12 @@ async fn echo_fragmented_datagram(payload: &[u8], reverse: bool) -> Vec<u8> {
         target_udp.send_to(&buf[..n], peer).await.expect("udp send");
     });
 
-    let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind cover");
-    let cover_port = cover_listener.local_addr().expect("cover addr").port();
-    let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind beam");
-    let beam_addr = beam_listener.local_addr().expect("beam addr");
-    let server_cfg = make_server_config(cover_port);
-    let server = tokio::spawn(async move {
-        let (sock, _) = beam_listener.accept().await.expect("accept beam");
-        handle_connection(sock, server_cfg).await
-    });
+    let (_beam_addr, v2_config, server) = common::start_test_v2_server().await;
 
     let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut config = offline_config();
-    config.client = make_client_config(beam_addr);
+    config.transport = v2_config;
     let stack = ProxyTcpStack::new(TcpStackConfig::default());
     let engine = tokio::spawn(run_tun_engine(engine_tun, stack, config, shutdown_rx));
 
@@ -273,8 +212,7 @@ async fn echo_fragmented_datagram(payload: &[u8], reverse: bool) -> Vec<u8> {
     let _ = engine.await;
     drop(host_tun);
     let _ = timeout(Duration::from_secs(3), echo).await;
-    let _ = timeout(Duration::from_secs(3), server).await;
-    drop(cover_listener);
+    server.abort();
     echoed
 }
 

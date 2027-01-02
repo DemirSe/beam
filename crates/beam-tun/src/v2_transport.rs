@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use beam_core::client::{BeamClientConfig, SocketProtector};
+use beam_core::socket::SocketProtector;
 use beam_core::v2::client::{V2ClientConfig, V2ClientError};
 use beam_core::v2::direct::{DirectError, V2DirectTcpStream};
 use beam_core::v2::frame::TargetAddr;
@@ -161,14 +161,6 @@ fn remember_reply_form(
     forms.insert(peer, form);
 }
 
-/// Transport-neutral accessors for route-exclusion candidate IPs.
-pub trait TransportCandidates {
-    /// Socket candidates tried for the upstream tunnel.
-    fn server_candidates(&self) -> Vec<SocketAddr>;
-    /// Deduplicated candidate IPs for `RoutePolicy::exclude_ips`.
-    fn server_candidate_ips(&self) -> Vec<IpAddr>;
-}
-
 /// Beam v2 engine configuration: client identity/TLS state plus pre-resolved
 /// server candidates. Key material and socket protectors stay redacted in
 /// [`fmt::Debug`].
@@ -280,54 +272,6 @@ impl fmt::Debug for V2EngineConfig {
             .field("client", &self.client)
             .field("server_candidates", &candidates)
             .finish()
-    }
-}
-
-impl TransportCandidates for V2EngineConfig {
-    fn server_candidates(&self) -> Vec<SocketAddr> {
-        V2EngineConfig::server_candidates(self)
-    }
-
-    fn server_candidate_ips(&self) -> Vec<IpAddr> {
-        V2EngineConfig::server_candidate_ips(self)
-    }
-}
-
-/// Selects the upstream tunnel transport for an engine run.
-///
-/// [`Self::V1`] keeps the existing `TunEngineConfig::client` path unchanged;
-/// [`Self::V2`] routes TCP and UDP through a lazy [`V2Transport`].
-#[derive(Clone, Debug, Default)]
-pub enum TunTransport {
-    /// Existing Beam v1 (REALITY + Vision / XUDP) transport.
-    #[default]
-    V1,
-    /// Beam v2 multiplexed TCP + TLS 1.3 transport.
-    V2(Arc<V2EngineConfig>),
-}
-
-impl TunTransport {
-    /// Wraps a v2 engine configuration.
-    pub fn v2(config: V2EngineConfig) -> Self {
-        Self::V2(Arc::new(config))
-    }
-
-    /// Returns `true` when this selects the Beam v2 transport.
-    pub fn is_v2(&self) -> bool {
-        matches!(self, Self::V2(_))
-    }
-
-    /// Transport-neutral server candidates for route exclusion.
-    pub fn server_candidates(&self, v1_client: &BeamClientConfig) -> Vec<SocketAddr> {
-        match self {
-            Self::V1 => v1_client.resolved_server_addrs(),
-            Self::V2(config) => config.server_candidates(),
-        }
-    }
-
-    /// Transport-neutral deduplicated candidate IPs for route exclusion.
-    pub fn server_candidate_ips(&self, v1_client: &BeamClientConfig) -> Vec<IpAddr> {
-        candidate_ips(&self.server_candidates(v1_client))
     }
 }
 
@@ -1392,7 +1336,7 @@ fn v2_connect_failure(err: &V2MuxError) -> DialFailure {
             | V2ClientError::AuthRejected
             | V2ClientError::UnexpectedFrame
             | V2ClientError::Frame(_) => DialFailure {
-                stage: DialFailureStage::RealityHandshake,
+                stage: DialFailureStage::TlsHandshake,
                 kind: DialFailureKind::Other,
             },
             V2ClientError::InvalidSni | V2ClientError::MissingPin | V2ClientError::InvalidPin => {
@@ -2178,51 +2122,67 @@ pin=ERERERERERERERERERERERERERERERERERERERERERE";
 
     #[test]
     fn candidate_update_replaces_shared_v2_candidates_and_rejects_empty() {
-        use beam_core::reality::RealityClientConfig;
-
         let parsed = beam_core::v2::link::parse(TEST_V2_LINK).expect("test v2 link");
         let first: SocketAddr = "203.0.113.10:8443".parse().expect("first candidate");
         let second: SocketAddr = "[2001:db8::1]:8443".parse().expect("second candidate");
         let next: SocketAddr = "198.51.100.7:8443".parse().expect("next candidate");
-        let v1_addr: SocketAddr = "192.0.2.20:443".parse().expect("v1 candidate");
-        let v1 = BeamClientConfig::new(
-            v1_addr,
-            RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-                .expect("reality config"),
-            [2u8; 16],
-        );
-        let v1_before = TunTransport::V1.server_candidates(&v1);
-        let v1_ips_before = TunTransport::V1.server_candidate_ips(&v1);
 
         let config =
             Arc::new(V2EngineConfig::from_link(&parsed, [first, second], None).expect("v2 config"));
-        let transport = TunTransport::V2(Arc::clone(&config));
         let v2 = V2Transport::new(Arc::clone(&config), None, Arc::new(DropCounters::default()));
         assert_eq!(config.server_candidates(), vec![first, second]);
-        assert_eq!(
-            transport.server_candidates(&v1),
-            vec![first, second],
-            "v2 route candidates come from the shared engine config"
-        );
-        assert_eq!(
-            transport.server_candidate_ips(&v1),
-            vec![first.ip(), second.ip()]
-        );
+        assert_eq!(config.server_candidate_ips(), vec![first.ip(), second.ip()]);
 
         assert!(v2.update_server_candidates(vec![next]));
         assert_eq!(config.server_candidates(), vec![next]);
         assert_eq!(config.server_candidate_ips(), vec![next.ip()]);
         assert_eq!(v2.server_candidates(), vec![next]);
         assert_eq!(v2.server_candidate_ips(), vec![next.ip()]);
-        assert_eq!(transport.server_candidates(&v1), vec![next]);
-        assert_eq!(transport.server_candidate_ips(&v1), vec![next.ip()]);
 
         assert!(!config.update_server_candidates(Vec::new()));
         assert_eq!(config.server_candidates(), vec![next]);
-        assert_eq!(transport.server_candidates(&v1), vec![next]);
         assert_eq!(v2.server_candidates(), vec![next]);
-        assert_eq!(TunTransport::V1.server_candidates(&v1), v1_before);
-        assert_eq!(TunTransport::V1.server_candidate_ips(&v1), v1_ips_before);
+    }
+
+    #[test]
+    fn v2_connect_failure_maps_stages_and_kinds() {
+        assert_eq!(DialFailureStage::TlsHandshake.as_str(), "tls_handshake");
+        assert_eq!(
+            v2_connect_failure(&V2MuxError::Timeout),
+            DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Timeout,
+            }
+        );
+        assert_eq!(
+            v2_connect_failure(&V2MuxError::Client(V2ClientError::Timeout)),
+            DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Timeout,
+            }
+        );
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert_eq!(
+            v2_connect_failure(&V2MuxError::Client(V2ClientError::Io(refused))),
+            DialFailure {
+                stage: DialFailureStage::TcpConnect,
+                kind: DialFailureKind::Refused,
+            }
+        );
+        assert_eq!(
+            v2_connect_failure(&V2MuxError::Client(V2ClientError::AuthRejected)),
+            DialFailure {
+                stage: DialFailureStage::TlsHandshake,
+                kind: DialFailureKind::Other,
+            }
+        );
+        assert_eq!(
+            v2_connect_failure(&V2MuxError::Closed),
+            DialFailure {
+                stage: DialFailureStage::Upstream,
+                kind: DialFailureKind::Other,
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,14 +1,12 @@
 //! Rootless integration tests for the Beam v2 `beam-tun` transport boundary.
 //!
-//! Each test runs against in-process v1/v2 listeners on loopback only.
+//! Each test runs against in-process v2 listeners on loopback only.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use beam_core::client::BeamClientConfig;
-use beam_core::reality::RealityClientConfig;
 use beam_core::v2::auth::{IdentityStore, UserIdentity};
 use beam_core::v2::frame::ChannelKind;
 use beam_core::v2::link;
@@ -22,8 +20,8 @@ use beam_tun::packet::{
 };
 use beam_tun::{
     DnsConfig, DnsUpstream, DropCounters, ExcludeIps, ProxyTcpStack, RoutePolicy, TcpStackConfig,
-    TunEngineConfig, TunTransport, TunnelActivity, UdpBridgeConfig, V2EngineConfig, V2Transport,
-    V2UdpNatBridge, run_tun_engine_with_activity_and_transport, run_tun_engine_with_transport,
+    TunEngineConfig, TunnelActivity, UdpBridgeConfig, V2EngineConfig, V2Transport, V2UdpNatBridge,
+    run_tun_engine, run_tun_engine_with_activity,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -488,17 +486,6 @@ async fn v2_transport_tcp_round_trip_ipv6_and_reconnect() {
         assert!(!transport.is_connected().await);
         tcp_round_trip(&transport, echo, b"v2-after-reset").await;
         assert!(server.accepted.load(Ordering::Acquire) >= 6);
-
-        let v1 = BeamClientConfig::new(
-            server.addr,
-            RealityClientConfig::new([1u8; 32], "0123456789abcdef", TEST_SNI).expect("reality"),
-            [2u8; 16],
-        );
-        assert_eq!(TunTransport::V1.server_candidates(&v1), vec![server.addr]);
-        assert_eq!(
-            TunTransport::V2(config).server_candidate_ips(&v1),
-            vec![server.addr.ip()]
-        );
     })
     .await
     .expect("test timed out");
@@ -1722,11 +1709,10 @@ async fn v2_heavy_destination_opens_direct_channel_when_supported() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Arc::new(TunnelActivity::new());
-        let engine_task = tokio::spawn(run_tun_engine_with_activity_and_transport(
+        let engine_task = tokio::spawn(run_tun_engine_with_activity(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
-            base_engine_config(None),
-            TunTransport::v2(server.engine_config()),
+            base_engine_config(Arc::new(server.engine_config()), None),
             shutdown_rx,
             Some(Arc::clone(&activity)),
         ));
@@ -1787,11 +1773,10 @@ async fn v2_direct_limit_falls_back_to_bulk_without_global_cooldown() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(65_535, 256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let activity = Arc::new(TunnelActivity::new());
-        let engine_task = tokio::spawn(run_tun_engine_with_activity_and_transport(
+        let engine_task = tokio::spawn(run_tun_engine_with_activity(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
-            base_engine_config(None),
-            TunTransport::v2(server.engine_config()),
+            base_engine_config(Arc::new(server.engine_config()), None),
             shutdown_rx,
             Some(Arc::clone(&activity)),
         ));
@@ -1866,11 +1851,10 @@ async fn v2_small_flow_stays_on_control_without_direct_or_bulk() {
         let (sink, sink_total, _) = spawn_recording_tcp_sink().await;
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let engine_task = tokio::spawn(run_tun_engine_with_transport(
+        let engine_task = tokio::spawn(run_tun_engine(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
-            base_engine_config(None),
-            TunTransport::v2(server.engine_config()),
+            base_engine_config(Arc::new(server.engine_config()), None),
             shutdown_rx,
         ));
 
@@ -1898,16 +1882,12 @@ async fn v2_small_flow_stays_on_control_without_direct_or_bulk() {
     .expect("test timed out");
 }
 
-fn base_engine_config(network_reset: Option<watch::Receiver<u64>>) -> TunEngineConfig {
-    let reality =
-        RealityClientConfig::new([1u8; 32], "0123456789abcdef", TEST_SNI).expect("reality");
-    let client = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
-        reality,
-        [2u8; 16],
-    );
+fn base_engine_config(
+    transport: Arc<V2EngineConfig>,
+    network_reset: Option<watch::Receiver<u64>>,
+) -> TunEngineConfig {
     TunEngineConfig {
-        client,
+        transport,
         route: RoutePolicy {
             reject_quic: false,
             drop_private_destinations: false,
@@ -2129,12 +2109,11 @@ async fn v2_engine_tcp_udp_round_trip_and_network_reset() {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (reset_tx, reset_rx) = watch::channel(0u64);
         let activity = Arc::new(TunnelActivity::new());
-        let engine_cfg = base_engine_config(Some(reset_rx));
-        let engine_task = tokio::spawn(run_tun_engine_with_activity_and_transport(
+        let engine_cfg = base_engine_config(Arc::clone(&v2_config), Some(reset_rx));
+        let engine_task = tokio::spawn(run_tun_engine_with_activity(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
             engine_cfg,
-            TunTransport::V2(Arc::clone(&v2_config)),
             shutdown_rx,
             Some(Arc::clone(&activity)),
         ));
@@ -2236,7 +2215,7 @@ async fn v2_engine_dns_doh_uses_control_lane_for_udp_and_tcp_53() {
         let (doh, cert) = spawn_mock_doh_server().await;
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut engine_cfg = base_engine_config(None);
+        let mut engine_cfg = base_engine_config(Arc::new(server.engine_config()), None);
         engine_cfg.route.intercept_dns = true;
         let peer = Ipv4Addr::new(172, 19, 0, 2);
         let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
@@ -2248,11 +2227,10 @@ async fn v2_engine_dns_doh_uses_control_lane_for_udp_and_tcp_53() {
         dns_cfg.custom_root_certs = vec![cert];
         dns_cfg.query_timeout = Duration::from_secs(3);
         engine_cfg.dns = Some(dns_cfg);
-        let engine_task = tokio::spawn(run_tun_engine_with_transport(
+        let engine_task = tokio::spawn(run_tun_engine(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
             engine_cfg,
-            TunTransport::v2(server.engine_config()),
             shutdown_rx,
         ));
 
@@ -2344,7 +2322,12 @@ async fn v2_engine_dns_uses_control_while_bulk_relay_active() {
         let echo = spawn_tcp_echo().await;
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut engine_cfg = base_engine_config(None);
+        let parsed = link::parse(&server.link).expect("parse link");
+        let client = beam_core::v2::client::V2ClientConfig::from_link(&parsed)
+            .expect("v2 client config")
+            .with_max_streams_per_lane(beam_core::v2::mux::CONTROL_RESERVED_STREAMS + 1);
+        let v2_config = V2EngineConfig::from_shared(Arc::new(client), [server.addr]);
+        let mut engine_cfg = base_engine_config(Arc::new(v2_config), None);
         engine_cfg.route.intercept_dns = true;
         let peer = Ipv4Addr::new(172, 19, 0, 2);
         let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
@@ -2356,16 +2339,10 @@ async fn v2_engine_dns_uses_control_while_bulk_relay_active() {
         dns_cfg.custom_root_certs = vec![cert];
         dns_cfg.query_timeout = Duration::from_secs(3);
         engine_cfg.dns = Some(dns_cfg);
-        let parsed = link::parse(&server.link).expect("parse link");
-        let client = beam_core::v2::client::V2ClientConfig::from_link(&parsed)
-            .expect("v2 client config")
-            .with_max_streams_per_lane(beam_core::v2::mux::CONTROL_RESERVED_STREAMS + 1);
-        let v2_config = V2EngineConfig::from_shared(Arc::new(client), [server.addr]);
-        let engine_task = tokio::spawn(run_tun_engine_with_transport(
+        let engine_task = tokio::spawn(run_tun_engine(
             engine_tun,
             ProxyTcpStack::new(TcpStackConfig::default()),
             engine_cfg,
-            TunTransport::v2(v2_config),
             shutdown_rx,
         ));
 

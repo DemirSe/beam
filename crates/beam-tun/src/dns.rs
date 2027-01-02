@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use beam_core::address::{Address, NetLocation};
-use beam_core::client::{BeamClientConfig, RealityPool, connect_tcp_vision_pooled, dial_tcp};
 use beam_core::v2::client::V2ClientError;
 use beam_core::v2::frame::{FrameError, TargetAddr};
 use beam_core::v2::mux::V2MuxError;
@@ -23,7 +21,6 @@ use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
-use crate::engine::{DialAdmission, DialFailure, DialFailureStage, DialGate, TunnelActivity};
 use crate::packet::{PayloadPatch, build_ip_udp_packet_patched_into};
 use crate::ratelimit::RateLimiter;
 use crate::stack::TunTcpStream;
@@ -65,7 +62,7 @@ const MAX_DNS_POOL_CONCURRENT: usize = 16;
 const DOH_POOLED_ATTEMPT_TIMEOUT_CAP: Duration = Duration::from_secs(1);
 /// Concurrent pooled queries on the mobile profile: above the old shared
 /// value of 4 so a page-load burst still parallelizes, below desktop so a
-/// burst of REALITY handshakes stays bounded on a low-end phone.
+/// burst of v2 handshakes stays bounded on a low-end phone.
 const MOBILE_DNS_POOL_CONCURRENT: usize = 8;
 /// Default serve-stale grace after `expires_at` for positive tunneled
 /// answers (RFC 8767): an expired entry inside the grace is served at once
@@ -362,14 +359,6 @@ mod doh_v2_dial_error_tests {
         let v2_config = Arc::new(V2EngineConfig::from_shared(Arc::new(client), [server_addr]));
         let transport = V2Transport::new(v2_config, None, Arc::new(DropCounters::default()));
 
-        let reality =
-            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", SNI)
-                .expect("reality config");
-        let client_cfg = BeamClientConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-            reality,
-            [2u8; 16],
-        );
         let (tun_tx, mut tun_rx) = mpsc::channel(8);
         let counters = Arc::new(DnsCounters::default());
         let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
@@ -379,8 +368,7 @@ mod doh_v2_dial_error_tests {
         });
         dns_cfg.query_timeout = Duration::from_secs(2);
         let interceptor =
-            DnsInterceptor::with_counters(client_cfg, dns_cfg, tun_tx, Arc::clone(&counters))
-                .with_v2_transport(transport);
+            DnsInterceptor::with_counters(transport, dns_cfg, tun_tx, Arc::clone(&counters));
 
         let wire = build_query(0x5151, "timeout.example");
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_321);
@@ -443,14 +431,6 @@ mod doh_v2_dial_error_tests {
             Some(Arc::clone(&gate)),
         );
 
-        let reality =
-            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", SNI)
-                .expect("reality config");
-        let client_cfg = BeamClientConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-            reality,
-            [2u8; 16],
-        );
         let (tun_tx, mut tun_rx) = mpsc::channel(8);
         let counters = Arc::new(DnsCounters::default());
         let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
@@ -460,8 +440,7 @@ mod doh_v2_dial_error_tests {
         });
         dns_cfg.query_timeout = Duration::from_millis(150);
         let interceptor =
-            DnsInterceptor::with_counters(client_cfg, dns_cfg, tun_tx, Arc::clone(&counters))
-                .with_v2_transport(transport);
+            DnsInterceptor::with_counters(transport, dns_cfg, tun_tx, Arc::clone(&counters));
         let wire = build_query(0x5152, "deadline.example");
         let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_322);
         let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
@@ -511,25 +490,16 @@ mod doh_v2_dial_error_tests {
         let connected_generation = transport.mux_generation();
         assert!(connected_generation > 0);
 
-        let reality =
-            beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", SNI)
-                .expect("reality config");
-        let client_cfg = BeamClientConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-            reality,
-            [2u8; 16],
-        );
         let (tun_tx, _tun_rx) = mpsc::channel(8);
         let interceptor = DnsInterceptor::new(
-            client_cfg,
+            transport.clone(),
             DnsConfig::new(DnsUpstream::Doh {
                 host: "dns.example".to_owned(),
                 port: 443,
                 path: "/dns-query".to_owned(),
             }),
             tun_tx,
-        )
-        .with_v2_transport(transport.clone());
+        );
 
         let _ = interceptor.seed_idle_doh_pool_for_test();
         let inflight_gen = interceptor
@@ -2147,7 +2117,7 @@ impl DnsCache {
 
 // Pooled DoH streams are only used through
 // `AsyncRead`/`AsyncWrite`, and boxing keeps the pool type constructible
-// in tests without a live REALITY+TLS handshake. Wire behavior is
+// in tests without a live beam+TLS handshake. Wire behavior is
 // unchanged (the dial site boxes the completed TLS stream).
 type DohTlsStream = Box<dyn TcpDnsIo>;
 
@@ -2180,7 +2150,7 @@ struct PooledConn<S> {
 /// Concurrency is bounded by `slots` ([`DnsConfig::pool_max_concurrent`]
 /// permits): each query holds one slot across `take -> (dial if empty) ->
 /// request I/O -> put`, so a cold burst performs at most `max_concurrent`
-/// concurrent REALITY handshakes, up to that many queries run I/O in parallel,
+/// concurrent v2 handshakes, up to that many queries run I/O in parallel,
 /// and a waiter that acquires a freed slot immediately reuses the warm
 /// connection the previous holder `put()` before releasing its permit.
 struct KeepAlivePool<S = DohTlsStream> {
@@ -2545,89 +2515,16 @@ async fn wait_coalesced_reply(
     }
 }
 
-/// Shared engine outage gate for fresh tunneled DNS dials.
-///
-/// Cloned into every spawned query so `dial_doh_stream` admits through the same
-/// [`DialGate`] the TCP relay uses: during a sustained outage only one
-/// probe per backoff interval dials, every other fresh DNS dial fails
-/// fast, and a fresh-handshake success clears the outage while a failure
-/// rebuilds the [`TunnelActivity`] streak that keeps the gate closed.
-/// Warm keep-alive reuse (the DoH pool and cache hits) never reaches a
-/// dial function, so it is never gated.
-#[derive(Clone)]
-struct DialGateHandle {
-    gate: Arc<DialGate>,
-    activity: Option<Arc<TunnelActivity>>,
-}
-
-impl DialGateHandle {
-    /// Admits one fresh tunneled dial, holding the outage-probe permit
-    /// (when taken) for the dial's duration. Healthy admissions take no
-    /// permit and add no wait.
-    fn admit(&self) -> io::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-        match self.gate.admit_fresh_dial(self.activity.as_deref()) {
-            DialAdmission::Allowed(permit) => Ok(permit),
-            DialAdmission::Rejected => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "tunneled DNS dial throttled by outage backoff",
-            )),
-        }
-    }
-
-    /// Records a fresh-handshake success: clears the gate's outage clock
-    /// and the activity failure streak, like a relay dial success.
-    fn record_fresh_success(&self, started: Instant) {
-        self.gate.record_success();
-        if let Some(tracker) = self.activity.as_ref() {
-            tracker.record_dial_success(
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
-        }
-    }
-
-    /// Records a REALITY-pool reuse: refreshes the last-success stamp
-    /// without clearing the streak or the gate clock, mirroring relay
-    /// pooled dials (the handshake happened earlier).
-    fn record_pooled_success(&self) {
-        if let Some(tracker) = self.activity.as_ref() {
-            tracker.record_pooled_dial_success();
-        }
-    }
-
-    /// Records a failed fresh dial. The probe slot was already advanced
-    /// at admission, so the cooldown stays active; the streak rebuild
-    /// keeps the gate in outage for later dials.
-    fn record_failure(&self, failure: DialFailure) {
-        if let Some(tracker) = self.activity.as_ref() {
-            tracker.record_dial_failure(failure);
-        }
-    }
-}
-
 /// Non-blocking DNS interceptor embedded in `beam-tun`'s engine loop.
 pub struct DnsInterceptor {
-    // `Arc`-shared so a cache miss clones two pointers instead of copying
-    // the whole `BeamClientConfig` on every miss.
-    client_config: Arc<BeamClientConfig>,
     dns_config: Arc<DnsConfig>,
     /// Pre-formatted static DoH request prefix.
     /// Embeds the secret DoH path, so [`DohPrefix`] cannot be printed.
     doh_prefix: Option<DohPrefix>,
     tls_config: Arc<ClientConfig>,
     doh_pool: Arc<KeepAlivePool<DohTlsStream>>,
-    /// Optional shared REALITY warm pool used for DoH dials with cold
-    /// fallback on pool miss/error.
-    reality_pool: Option<Arc<RealityPool>>,
-    /// Optional shared engine outage gate for fresh tunneled DNS dials
-    /// (`None` in standalone use, so behavior is unchanged there).
-    dial_gate: Option<Arc<DialGate>>,
-    /// Activity tracker paired with `dial_gate`: its failure streak is
-    /// the gate's outage signal, and fresh DNS dial outcomes are
-    /// recorded into it exactly like relay dials.
-    dial_activity: Option<Arc<TunnelActivity>>,
-    /// Optional v2 transport. When set, DoH dials open a Control-lane v2
-    /// TCP stream instead of using the v1 client, REALITY pool, or gate.
-    v2_transport: Option<V2Transport>,
+    /// Beam v2 transport for Control-lane DoH dials.
+    transport: V2Transport,
     cache: Arc<Mutex<DnsCache>>,
     in_flight: Arc<Mutex<InFlightMap>>,
     inflight: Arc<Semaphore>,
@@ -2647,12 +2544,12 @@ pub struct DnsInterceptor {
 impl DnsInterceptor {
     /// Creates a new [`DnsInterceptor`] writing synthesized UDP/53 replies into `tun_tx`.
     pub fn new(
-        client_config: BeamClientConfig,
+        transport: V2Transport,
         dns_config: DnsConfig,
         tun_tx: mpsc::Sender<Vec<u8>>,
     ) -> Self {
         let interceptor = Self::with_pool(
-            client_config,
+            transport,
             dns_config,
             tun_tx,
             Arc::new(DnsCounters::default()),
@@ -2669,12 +2566,12 @@ impl DnsInterceptor {
     /// Creates a [`DnsInterceptor`] that shares `counters` instead of owning
     /// fresh ones, so external telemetry can poll live DNS health.
     pub fn with_counters(
-        client_config: BeamClientConfig,
+        transport: V2Transport,
         dns_config: DnsConfig,
         tun_tx: mpsc::Sender<Vec<u8>>,
         counters: Arc<DnsCounters>,
     ) -> Self {
-        let interceptor = Self::with_pool(client_config, dns_config, tun_tx, counters);
+        let interceptor = Self::with_pool(transport, dns_config, tun_tx, counters);
         info!(
             upstream = %interceptor.dns_config.upstream,
             upstream_kind = interceptor.dns_config.upstream.kind(),
@@ -2682,41 +2579,6 @@ impl DnsInterceptor {
             "DNS interceptor configured"
         );
         interceptor
-    }
-
-    /// Builder: route tunneled DoH dials through `pool`, reusing warmed
-    /// REALITY streams and falling back to a fresh dial on a pool miss or
-    /// failed pooled open. Existing behavior is unchanged when this builder
-    /// is not called.
-    pub fn with_reality_pool(mut self, pool: Arc<RealityPool>) -> Self {
-        self.reality_pool = Some(pool);
-        self
-    }
-
-    /// Builder: gate fresh tunneled DNS dials through the engine's shared
-    /// outage [`DialGate`], with `activity` as the streak source and
-    /// outcome sink. `activity: None` keeps the gate's concurrency permits
-    /// but never engages outage backoff (no streak to read). Existing
-    /// behavior is unchanged when this builder is not called.
-    pub(crate) fn with_dial_gate(
-        mut self,
-        gate: Arc<DialGate>,
-        activity: Option<Arc<TunnelActivity>>,
-    ) -> Self {
-        self.dial_gate = Some(gate);
-        self.dial_activity = activity;
-        self
-    }
-
-    /// Builder: route tunneled DoH dials through `transport` on the v2
-    /// `Control` lane instead of the v1 REALITY client. The v2 transport
-    /// owns the Control connect gate, so the v1 client, `RealityPool`, and
-    /// `DialGateHandle` are not used in this mode.
-    pub fn with_v2_transport(mut self, transport: V2Transport) -> Self {
-        self.doh_pool
-            .set_source_generation(transport.mux_generation_counter());
-        self.v2_transport = Some(transport);
-        self
     }
 
     /// Builder: reuse the engine's bounded TUN reply buffer pool for
@@ -2734,17 +2596,8 @@ impl DnsInterceptor {
             .is_some_and(|own| Arc::ptr_eq(own, pool))
     }
 
-    /// Clones the shared outage-gate handle for one spawned query, or
-    /// `None` when no gate is attached (standalone use).
-    fn dial_gate_handle(&self) -> Option<DialGateHandle> {
-        self.dial_gate.as_ref().map(|gate| DialGateHandle {
-            gate: Arc::clone(gate),
-            activity: self.dial_activity.clone(),
-        })
-    }
-
     fn with_pool(
-        client_config: BeamClientConfig,
+        transport: V2Transport,
         dns_config: DnsConfig,
         tun_tx: mpsc::Sender<Vec<u8>>,
         counters: Arc<DnsCounters>,
@@ -2781,21 +2634,19 @@ impl DnsInterceptor {
                 .clamp(1, DNS_POOL_BUDGET_UPPER_LIMIT),
             dns_config.pool_idle_ttl,
         );
+        let doh_pool = Arc::new(KeepAlivePool::new(
+            "doh_pool",
+            pool_max_size,
+            pool_max_concurrent,
+            pool_idle_ttl,
+        ));
+        doh_pool.set_source_generation(transport.mux_generation_counter());
         Self {
-            client_config: Arc::new(client_config),
             dns_config: Arc::new(dns_config),
             doh_prefix,
             tls_config,
-            doh_pool: Arc::new(KeepAlivePool::new(
-                "doh_pool",
-                pool_max_size,
-                pool_max_concurrent,
-                pool_idle_ttl,
-            )),
-            reality_pool: None,
-            dial_gate: None,
-            dial_activity: None,
-            v2_transport: None,
+            doh_pool,
+            transport,
             cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_QUERIES)),
@@ -3033,14 +2884,11 @@ impl DnsInterceptor {
             map: Arc::clone(&self.in_flight),
             key: Some(key),
         };
-        let client_cfg = Arc::clone(&self.client_config);
         let dns_cfg = Arc::clone(&self.dns_config);
         let doh_prefix = self.doh_prefix.clone();
         let tls_cfg = Arc::clone(&self.tls_config);
         let doh_pool = Arc::clone(&self.doh_pool);
-        let reality_pool = self.reality_pool.clone();
-        let dial_gate = self.dial_gate_handle();
-        let v2_transport = self.v2_transport.clone();
+        let transport = self.transport.clone();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let expected_tx_id = None;
@@ -3051,14 +2899,11 @@ impl DnsInterceptor {
             let result = tokio::select! {
                 biased;
                 _ = net_gen_rx.changed() => return,
-                res = resolve_tunneled_gated(
-                    &client_cfg,
+                res = resolve_tunneled(
                     &dns_cfg.upstream,
                     &tls_cfg,
                     &doh_pool,
-                    reality_pool.as_deref(),
-                    dial_gate.as_ref(),
-                    v2_transport.as_ref(),
+                    &transport,
                     &wire_owned,
                     dns_cfg.query_timeout,
                     doh_prefix.as_deref(),
@@ -3444,15 +3289,12 @@ impl DnsInterceptor {
             return;
         }
 
-        // Two `Arc` clones: no `String` or `BeamClientConfig` copies per miss.
-        let client_cfg = Arc::clone(&self.client_config);
+        // Two `Arc` clones: no `String` or client-config copies per miss.
         let dns_cfg = Arc::clone(&self.dns_config);
         let doh_prefix = self.doh_prefix.clone();
         let tls_cfg = Arc::clone(&self.tls_config);
         let doh_pool = Arc::clone(&self.doh_pool);
-        let reality_pool = self.reality_pool.clone();
-        let dial_gate = self.dial_gate_handle();
-        let v2_transport = self.v2_transport.clone();
+        let transport = self.transport.clone();
         let cache = Arc::clone(&self.cache);
         let counters = Arc::clone(&self.counters);
         let stale_udp_limit = fast.udp_limit;
@@ -3466,14 +3308,11 @@ impl DnsInterceptor {
                 biased;
                 // A network change cancels the in-flight query immediately.
                 _ = net_gen_rx.changed() => return,
-                res = resolve_tunneled_gated(
-                    &client_cfg,
+                res = resolve_tunneled(
                     &dns_cfg.upstream,
                     &tls_cfg,
                     &doh_pool,
-                    reality_pool.as_deref(),
-                    dial_gate.as_ref(),
-                    v2_transport.as_ref(),
+                    &transport,
                     &wire_owned,
                     dns_cfg.query_timeout,
                     doh_prefix.as_deref(),
@@ -3771,14 +3610,11 @@ async fn write_tcp_reply(stream: &mut TunTcpStream, reply: &[u8], deadline: Dura
     .is_ok_and(|result| result.is_ok())
 }
 #[allow(clippy::too_many_arguments)]
-async fn resolve_tunneled_gated(
-    client_cfg: &BeamClientConfig,
+async fn resolve_tunneled(
     upstream: &DnsUpstream,
     tls_cfg: &Arc<ClientConfig>,
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    v2_transport: Option<&V2Transport>,
+    transport: &V2Transport,
     query: &[u8],
     query_timeout: Duration,
     doh_prefix: Option<&[u8]>,
@@ -3789,12 +3625,9 @@ async fn resolve_tunneled_gated(
     // fresh `query_timeout` and absolute deadline for I/O
     // (`run_io_after_bounded_slot`).
     resolve_doh_over_beam(
-        client_cfg,
         tls_cfg,
         doh_pool,
-        reality_pool,
-        dial_gate,
-        v2_transport,
+        transport,
         host,
         *port,
         path,
@@ -3950,80 +3783,16 @@ async fn send_doh_pooled_http_request<S: tokio::io::AsyncRead + tokio::io::Async
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pooled DoH attempt timed out"))?
 }
 
-/// Dials a fresh tunneled stream and completes the TLS handshake for a DoH upstream.
-///
-/// In v2 mode the dial opens a Control-lane v2 TCP stream bounded by the
-/// caller `deadline` and never uses the v1 client, REALITY pool, or v1 dial
-/// gate. In v1 mode, when `dial_gate` is attached the whole dial (REALITY +
-/// DoH TLS) is admitted through the shared outage gate first and holds the
-/// probe permit until the TLS handshake settles. A fresh REALITY success
-/// clears the outage; a pooled reuse only refreshes the success stamp; a
-/// failure feeds the activity streak.
-#[allow(clippy::too_many_arguments)]
+/// Dials a fresh tunneled v2 Control stream and completes the TLS handshake
+/// for a DoH upstream, bounded by the caller `deadline`.
 async fn dial_doh_stream(
-    client_cfg: &BeamClientConfig,
+    transport: &V2Transport,
     tls_cfg: &Arc<ClientConfig>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    v2_transport: Option<&V2Transport>,
     host: &str,
     port: u16,
     deadline: tokio::time::Instant,
 ) -> io::Result<(DohTlsStream, u64)> {
-    if let Some(transport) = v2_transport {
-        return dial_doh_stream_v2(transport, tls_cfg, host, port, deadline).await;
-    }
-    let _probe_permit = match dial_gate {
-        Some(handle) => handle.admit()?,
-        None => None,
-    };
-    let started = Instant::now();
-    let address = if let Ok(ip) = host.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(v4) => Address::Ipv4(v4),
-            IpAddr::V6(v6) => Address::Ipv6(v6),
-        }
-    } else {
-        Address::Domain(host.to_owned())
-    };
-    let dest = NetLocation { address, port };
-    let beam_result = match reality_pool {
-        Some(pool) => connect_tcp_vision_pooled(client_cfg, dest, pool).await,
-        None => dial_tcp(client_cfg, dest)
-            .await
-            .map(|stream| (stream, false)),
-    };
-    let (beam_stream, used_pool) = match beam_result {
-        Ok(pair) => pair,
-        Err(err) => {
-            if let Some(handle) = dial_gate {
-                handle.record_failure(DialFailure::from_client_error(&err));
-            }
-            return Err(io::Error::other(err.to_string()));
-        }
-    };
-
-    let server_name = ServerName::try_from(host.to_owned())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DoH TLS server name"))?;
-    let connector = TlsConnector::from(Arc::clone(tls_cfg));
-    match connector.connect(server_name, beam_stream).await {
-        Ok(tls) => {
-            if let Some(handle) = dial_gate {
-                if used_pool {
-                    handle.record_pooled_success();
-                } else {
-                    handle.record_fresh_success(started);
-                }
-            }
-            Ok((Box::new(tls), 0))
-        }
-        Err(err) => {
-            if let Some(handle) = dial_gate {
-                handle.record_failure(DialFailure::from_io_error(&err, DialFailureStage::Upstream));
-            }
-            Err(err)
-        }
-    }
+    dial_doh_stream_v2(transport, tls_cfg, host, port, deadline).await
 }
 
 /// Maps a DoH upstream host/port to a v2 target, rejecting IPv6 literals.
@@ -4084,12 +3853,9 @@ async fn dial_doh_stream_v2(
 
 #[allow(clippy::too_many_arguments)]
 async fn resolve_doh_over_beam(
-    client_cfg: &BeamClientConfig,
     tls_cfg: &Arc<ClientConfig>,
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    v2_transport: Option<&V2Transport>,
+    transport: &V2Transport,
     host: &str,
     port: u16,
     path: &str,
@@ -4111,19 +3877,16 @@ async fn resolve_doh_over_beam(
     };
 
     // Bounded slot held across `take -> (dial if empty) -> request I/O ->
-    // put`: at most `pool_max_concurrent` concurrent REALITY+TLS handshakes,
+    // put`: at most `pool_max_concurrent` concurrent v2+TLS handshakes,
     // up to that many queries run I/O in parallel, and `put()` happens
     // before the permit is released so waiters reuse warm connections.
     // The slot wait is bounded separately; I/O gets a fresh timeout and
     // absolute deadline so v2 connects count a deadline expiry as a failure.
     run_io_after_bounded_slot(doh_pool, slot_wait, query_timeout, |deadline| {
         resolve_doh_with_slot(
-            client_cfg,
             tls_cfg,
             doh_pool,
-            reality_pool,
-            dial_gate,
-            v2_transport,
+            transport,
             host,
             port,
             prefix,
@@ -4137,12 +3900,9 @@ async fn resolve_doh_over_beam(
 
 #[allow(clippy::too_many_arguments)]
 async fn resolve_doh_with_slot(
-    client_cfg: &BeamClientConfig,
     tls_cfg: &Arc<ClientConfig>,
     doh_pool: &Arc<KeepAlivePool<DohTlsStream>>,
-    reality_pool: Option<&RealityPool>,
-    dial_gate: Option<&DialGateHandle>,
-    v2_transport: Option<&V2Transport>,
+    transport: &V2Transport,
     host: &str,
     port: u16,
     prefix: &[u8],
@@ -4155,17 +3915,8 @@ async fn resolve_doh_with_slot(
         Some(tls) => (tls, pooled_gen, 0, true),
         None => {
             let fresh_clear_gen = doh_pool.clear_generation();
-            let (tls, fresh_mux_gen) = dial_doh_stream(
-                client_cfg,
-                tls_cfg,
-                reality_pool,
-                dial_gate,
-                v2_transport,
-                host,
-                port,
-                deadline,
-            )
-            .await?;
+            let (tls, fresh_mux_gen) =
+                dial_doh_stream(transport, tls_cfg, host, port, deadline).await?;
             (tls, fresh_clear_gen, fresh_mux_gen, false)
         }
     };
@@ -4212,17 +3963,8 @@ async fn resolve_doh_with_slot(
                 }
             }
             let fresh_clear_gen = doh_pool.clear_generation();
-            let (mut fresh, fresh_mux_gen) = dial_doh_stream(
-                client_cfg,
-                tls_cfg,
-                reality_pool,
-                dial_gate,
-                v2_transport,
-                host,
-                port,
-                deadline,
-            )
-            .await?;
+            let (mut fresh, fresh_mux_gen) =
+                dial_doh_stream(transport, tls_cfg, host, port, deadline).await?;
             let (body, reusable) = send_doh_http_request(&mut fresh, prefix, query).await?;
             if reusable {
                 doh_pool.put_fresh(fresh, fresh_clear_gen, fresh_mux_gen, Instant::now());
@@ -4591,222 +4333,5 @@ mod pool_concurrency_tests {
         .expect_err("slot wait must expire while the only slot is held");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         drop(held);
-    }
-}
-
-#[cfg(test)]
-mod dial_gate_tests {
-    use super::*;
-    use crate::engine::DialFailureKind;
-
-    fn refused_failure() -> DialFailure {
-        DialFailure {
-            stage: DialFailureStage::TcpConnect,
-            kind: DialFailureKind::Refused,
-        }
-    }
-
-    fn dummy_client_cfg() -> BeamClientConfig {
-        let dummy_reality = beam_core::reality::RealityClientConfig::new(
-            [1u8; 32],
-            "0123456789abcdef",
-            "whatsapp.net",
-        )
-        .expect("reality");
-        // Loopback port 1 refuses fast on Unix; Windows retries the refused
-        // SYN for ~2 s, so bound the dial below the 1 s outage-probe cooldown
-        // to keep the gated-fast-fail assertion deterministic.
-        let mut config = BeamClientConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-            dummy_reality,
-            [2u8; 16],
-        );
-        config.handshake_timeout = Duration::from_millis(100);
-        config
-    }
-
-    fn doh_upstream() -> DnsUpstream {
-        DnsUpstream::Doh {
-            host: "dns.example".to_owned(),
-            port: 443,
-            path: "/dns-query".to_owned(),
-        }
-    }
-
-    fn gated_interceptor(
-        gate: Arc<DialGate>,
-        activity: Arc<TunnelActivity>,
-    ) -> (DnsInterceptor, Arc<BeamClientConfig>) {
-        let client_cfg = dummy_client_cfg();
-        let (tun_tx, _tun_rx) = mpsc::channel(8);
-        let interceptor =
-            DnsInterceptor::new(client_cfg.clone(), DnsConfig::new(doh_upstream()), tun_tx)
-                .with_dial_gate(gate, Some(activity));
-        (interceptor, Arc::new(client_cfg))
-    }
-
-    #[tokio::test]
-    async fn tunneled_dns_dials_fast_fail_during_outage_cooldown_without_dialing() {
-        let activity = Arc::new(TunnelActivity::new());
-        for _ in 0..crate::engine::OUTAGE_BACKOFF_STREAK {
-            activity.record_dial_failure(refused_failure());
-        }
-        let gate = Arc::new(DialGate::new(2, Instant::now()));
-        let (interceptor, client_cfg) = gated_interceptor(Arc::clone(&gate), Arc::clone(&activity));
-        let handle = interceptor.dial_gate_handle().expect("gate attached");
-
-        // The first dial is the single outage probe: it really dials, the
-        // refused loopback port fails it, and the failure is recorded.
-        let probe_err = timeout(
-            Duration::from_secs(5),
-            dial_doh_stream(
-                &client_cfg,
-                &interceptor.tls_config,
-                None,
-                Some(&handle),
-                None,
-                "dns.example",
-                443,
-                tokio::time::Instant::now() + Duration::from_secs(4),
-            ),
-        )
-        .await
-        .expect("probe dial is bounded")
-        .map(|_| ())
-        .expect_err("probe to a refused loopback port fails");
-        assert!(
-            !probe_err.to_string().contains("outage backoff"),
-            "probe must dial, not gate-reject: {probe_err}"
-        );
-        assert_eq!(
-            activity.dial_failure_count(),
-            crate::engine::OUTAGE_BACKOFF_STREAK + 1,
-            "probe failure recorded"
-        );
-
-        // Cooldown: fresh tunneled dials fast-fail at once, without
-        // dialing and without recording a new failure.
-        let failures_before = activity.dial_failure_count();
-        let started = Instant::now();
-        let doh_err = timeout(
-            Duration::from_secs(2),
-            dial_doh_stream(
-                &client_cfg,
-                &interceptor.tls_config,
-                None,
-                Some(&handle),
-                None,
-                "dns.example",
-                443,
-                tokio::time::Instant::now() + Duration::from_secs(4),
-            ),
-        )
-        .await
-        .expect("gated DoH dial is bounded")
-        .map(|_| ())
-        .expect_err("gated DoH dial fails fast");
-        assert_gate_error(&doh_err);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "gate rejection is immediate, took {:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            activity.dial_failure_count(),
-            failures_before,
-            "rejected dials must not dial or record failures"
-        );
-
-        // Recovery: a fresh success clears the gate and the streak, so
-        // the next dial proceeds (and its refused failure is recorded).
-        handle.record_fresh_success(Instant::now());
-        assert_eq!(activity.consecutive_failure_count(), 0);
-        let after_err = timeout(
-            Duration::from_secs(5),
-            dial_doh_stream(
-                &client_cfg,
-                &interceptor.tls_config,
-                None,
-                Some(&handle),
-                None,
-                "dns.example",
-                443,
-                tokio::time::Instant::now() + Duration::from_secs(4),
-            ),
-        )
-        .await
-        .expect("recovered dial is bounded")
-        .map(|_| ())
-        .expect_err("recovered dial reaches the refused port");
-        assert!(
-            !after_err.to_string().contains("outage backoff"),
-            "recovered dial must dial, not gate-reject: {after_err}"
-        );
-        assert_eq!(activity.consecutive_failure_count(), 1);
-    }
-
-    fn assert_gate_error(err: &io::Error) {
-        assert!(
-            err.to_string().contains("outage backoff"),
-            "expected outage gate rejection, got: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn tunneled_dns_dials_proceed_when_healthy_or_ungated() {
-        let activity = Arc::new(TunnelActivity::new());
-        let gate = Arc::new(DialGate::new(2, Instant::now()));
-        let (interceptor, client_cfg) = gated_interceptor(Arc::clone(&gate), Arc::clone(&activity));
-        let handle = interceptor.dial_gate_handle().expect("gate attached");
-
-        // Healthy streak: repeated fresh dials all reach the dial path.
-        for _ in 0..2 {
-            let err = timeout(
-                Duration::from_secs(5),
-                dial_doh_stream(
-                    &client_cfg,
-                    &interceptor.tls_config,
-                    None,
-                    Some(&handle),
-                    None,
-                    "dns.example",
-                    443,
-                    tokio::time::Instant::now() + Duration::from_secs(4),
-                ),
-            )
-            .await
-            .expect("healthy dial is bounded")
-            .map(|_| ())
-            .expect_err("healthy dial reaches the refused port");
-            assert!(
-                !err.to_string().contains("outage backoff"),
-                "healthy dial must not gate-reject: {err}"
-            );
-        }
-        assert_eq!(activity.dial_failure_count(), 2);
-
-        // Standalone interceptor (no gate attached): unchanged behavior.
-        let client_cfg = dummy_client_cfg();
-        let (tun_tx, _tun_rx) = mpsc::channel(8);
-        let plain = DnsInterceptor::new(client_cfg.clone(), DnsConfig::new(doh_upstream()), tun_tx);
-        assert!(plain.dial_gate_handle().is_none());
-        let err = timeout(
-            Duration::from_secs(5),
-            dial_doh_stream(
-                &client_cfg,
-                &plain.tls_config,
-                None,
-                plain.dial_gate_handle().as_ref(),
-                None,
-                "dns.example",
-                443,
-                tokio::time::Instant::now() + Duration::from_secs(4),
-            ),
-        )
-        .await
-        .expect("ungated dial is bounded")
-        .map(|_| ())
-        .expect_err("ungated dial reaches the refused port");
-        assert!(!err.to_string().contains("outage backoff"));
     }
 }

@@ -19,21 +19,20 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use beam_core::xudp::MAX_PAYLOAD_LEN;
-
 use crate::packet::{
     Ipv4FragmentView, build_reassembled_ipv4, ipv4_fragment_quote, parse_ipv4_fragment,
 };
 use crate::stats::DropCounters;
+use crate::udp::MAX_UDP_PAYLOAD_LEN;
 
 /// Most fragmented datagrams buffered at the same time.
 pub const MAX_REASSEMBLIES: usize = 64;
 /// Most fragment payload bytes buffered across every datagram.
 pub const MAX_REASSEMBLY_BYTES: usize = 256 * 1024;
 /// Largest inner datagram payload that is still worth reassembling: a UDP
-/// header plus the largest payload the XUDP bridge forwards. A larger datagram
+/// header plus the largest payload the UDP bridge forwards. A larger datagram
 /// gets the existing ICMP fragmentation-needed reply instead.
-pub const MAX_DATAGRAM_BYTES: usize = 8 + MAX_PAYLOAD_LEN;
+pub const MAX_DATAGRAM_BYTES: usize = 8 + MAX_UDP_PAYLOAD_LEN;
 /// Most fragments in one datagram. The default MTU produces 6, and any valid
 /// IPv4 MTU (>= 576) needs at most 15 for [`MAX_DATAGRAM_BYTES`].
 pub const MAX_FRAGMENTS: usize = 16;

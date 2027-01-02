@@ -20,6 +20,27 @@ fn build_query(tx_id: u16, name: &str, qtype: u16) -> Vec<u8> {
     out
 }
 
+const TEST_V2_LINK: &str = "beam2://\
+AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw@203.0.113.10:8443?sni=whatsapp.net&\
+pin=ERERERERERERERERERERERERERERERERERERERERERE";
+
+fn test_transport_to(server_addr: SocketAddr) -> V2Transport {
+    let parsed = beam_core::v2::link::parse(TEST_V2_LINK).expect("test v2 link");
+    let config = Arc::new(
+        crate::v2_transport::V2EngineConfig::from_link(&parsed, [server_addr], None)
+            .expect("v2 engine config"),
+    );
+    V2Transport::new(
+        config,
+        None,
+        Arc::new(crate::stats::DropCounters::default()),
+    )
+}
+
+fn test_transport() -> V2Transport {
+    test_transport_to(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1))
+}
+
 #[test]
 fn mobile_profile_uses_a_smaller_pool_and_shorter_ttl() {
     let upstream = DnsUpstream::Doh {
@@ -87,16 +108,8 @@ async fn mobile_interceptor_pools_enforce_idle_concurrent_and_ttl_limits() {
         port: 443,
         path: "/dns-query".to_owned(),
     };
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let (tun_tx, _tun_rx) = mpsc::channel(8);
-    let interceptor = DnsInterceptor::new(client_cfg, DnsConfig::mobile(upstream), tun_tx);
+    let interceptor = DnsInterceptor::new(test_transport(), DnsConfig::mobile(upstream), tun_tx);
 
     assert_eq!(interceptor.doh_pool.max_idle, 2, "doh idle budget");
     assert_eq!(
@@ -121,22 +134,11 @@ fn interceptor_pool_budgets_are_clamped_so_semaphore_never_panics() {
         path: "/dns-query".to_owned(),
     };
     let make_interceptor = |pool_max_size: usize, pool_max_concurrent: usize| {
-        let dummy_reality = beam_core::reality::RealityClientConfig::new(
-            [1u8; 32],
-            "0123456789abcdef",
-            "whatsapp.net",
-        )
-        .expect("reality");
-        let client_cfg = BeamClientConfig::new(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-            dummy_reality,
-            [2u8; 16],
-        );
         let mut dns_cfg = DnsConfig::new(upstream.clone());
         dns_cfg.pool_max_size = pool_max_size;
         dns_cfg.pool_max_concurrent = pool_max_concurrent;
         let (tun_tx, _tun_rx) = mpsc::channel(8);
-        DnsInterceptor::new(client_cfg, dns_cfg, tun_tx)
+        DnsInterceptor::new(test_transport(), dns_cfg, tun_tx)
     };
 
     let maxed = make_interceptor(usize::MAX, usize::MAX);
@@ -880,17 +882,16 @@ fn test_interceptor_with_server(
     server_addr: SocketAddr,
 ) -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
     let (tun_tx, tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(server_addr, dummy_reality, [2u8; 16]);
     let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
     dns_cfg.query_timeout = Duration::from_millis(300);
-    (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
+    (
+        DnsInterceptor::new(test_transport_to(server_addr), dns_cfg, tun_tx),
+        tun_rx,
+    )
 }
 
 fn tcp_stream_pair() -> (TunTcpStream, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
@@ -1116,10 +1117,6 @@ async fn network_change_cancels_inflight_query_without_reply_or_cache_entry() {
     });
 
     let (tun_tx, mut tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(silent_addr, dummy_reality, [2u8; 16]);
     let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
@@ -1128,7 +1125,7 @@ async fn network_change_cancels_inflight_query_without_reply_or_cache_entry() {
     // Far longer than the deadline below, so only cancellation can finish
     // the query in time.
     dns_cfg.query_timeout = Duration::from_secs(30);
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    let interceptor = DnsInterceptor::new(test_transport_to(silent_addr), dns_cfg, tun_tx);
 
     let wire = build_query(0x9001, "nas.lan", 1);
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 55_100);
@@ -1213,21 +1210,13 @@ async fn counters_track_upstream_failures() {
 async fn cache_hits_count_tun_tx_full_drops() {
     // A 1-slot reply channel: the second cached hit cannot be queued.
     let (tun_tx, tun_rx) = mpsc::channel(1);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
     dns_cfg.cache_size = 8;
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    let interceptor = DnsInterceptor::new(test_transport(), dns_cfg, tun_tx);
 
     let query = parse_dns_query(&build_query(0x9101, "cached.example", 1)).expect("query");
     interceptor.cache.lock().expect("cache").insert(
@@ -1394,21 +1383,13 @@ async fn interceptor_handle_query_uses_wired_reply_pool() {
     assert!(!pool.is_empty(), "seeded reply buffer must enter the pool");
 
     let (tun_tx, mut tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
     let interceptor =
-        DnsInterceptor::new(client_cfg, dns_cfg, tun_tx).with_reply_pool(Arc::clone(&pool));
+        DnsInterceptor::new(test_transport(), dns_cfg, tun_tx).with_reply_pool(Arc::clone(&pool));
 
     let query_wire = build_query(0x9101, "cached.example", 1);
     let query = parse_dns_query(&query_wire).expect("query");
@@ -1682,20 +1663,12 @@ fn build_query_with_edns0_do(tx_id: u16, name: &str, qtype: u16, dnssec_ok: bool
 #[tokio::test]
 async fn concurrency_limit_full_replies_with_servfail() {
     let (tun_tx, mut tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    let interceptor = DnsInterceptor::new(test_transport(), dns_cfg, tun_tx);
 
     // Exhaust all inflight DNS query permits.
     let _held_permits = interceptor
@@ -1929,20 +1902,12 @@ fn doh_pool_generation_rejects_stale_put_after_clear() {
 #[test]
 fn malformed_queries_count_as_dropped_malformed() {
     let (tun_tx, mut tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    let interceptor = DnsInterceptor::new(test_transport(), dns_cfg, tun_tx);
     let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 54_123);
     let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), 53);
 
@@ -2144,21 +2109,16 @@ fn build_padded_edns0_query(tx_id: u16, qtype: u16, len: usize) -> Vec<u8> {
 
 fn test_aaaa_suppression_interceptor() -> (DnsInterceptor, mpsc::Receiver<Vec<u8>>) {
     let (tun_tx, tun_rx) = mpsc::channel(8);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
     dns_cfg.query_timeout = Duration::from_millis(300);
-    (DnsInterceptor::new(client_cfg, dns_cfg, tun_tx), tun_rx)
+    (
+        DnsInterceptor::new(test_transport(), dns_cfg, tun_tx),
+        tun_rx,
+    )
 }
 
 /// Returns `true` when the IPv4 header and the UDP checksum of `pkt`
@@ -3094,24 +3054,13 @@ fn dns_negative_answers_never_serve_stale() {
 #[tokio::test]
 async fn dns_stale_hit_returns_immediately_spawns_one_refresh_and_cooldown_bounds_retries() {
     let (tun_tx, mut tun_rx) = mpsc::channel(64);
-    let dummy_reality =
-        beam_core::reality::RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net")
-            .expect("reality");
-    // Tunneled upstream points at a dead loopback port: the background
-    // refresh fails at once (the serve-stale-on-error case), while the
-    // caller must still get the stale answer without waiting on it.
-    let client_cfg = BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-        dummy_reality,
-        [2u8; 16],
-    );
     let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "1.1.1.1".to_owned(),
         port: 443,
         path: "/dns-query".to_owned(),
     });
     dns_cfg.query_timeout = Duration::from_millis(300);
-    let interceptor = DnsInterceptor::new(client_cfg, dns_cfg, tun_tx);
+    let interceptor = DnsInterceptor::new(test_transport(), dns_cfg, tun_tx);
     assert_eq!(interceptor.dns_config.stale_grace, Duration::from_secs(300));
 
     // Seed an entry stored 3 s ago with a 2 s TTL: expired 1 s ago,
@@ -3750,10 +3699,10 @@ async fn dns_refresh_ahead_serves_fresh_hit_and_spawns_one_refresh() {
     );
 }
 
-// --- Mock DoH (HTTPS) behind a loopback `beam` REALITY server ---
+// --- Mock DoH (HTTPS) behind a loopback `beam` v2 server ---
 //
 // These tests exercise the real tunneled DoH path end to end: the
-// interceptor dials a loopback REALITY server (`beam_core::tls::
+// interceptor dials a loopback v2 server (`beam_core::v2::server::
 // handle_connection`), which dials the mock DoH listener; the mock serves
 // HTTPS with a runtime-generated self-signed Ed25519 cert for 127.0.0.1
 // (hand-built DER signed via aws-lc-rs, already a dev-dependency, so no
@@ -3765,11 +3714,6 @@ async fn dns_refresh_ahead_serves_fresh_hit_and_spawns_one_refresh() {
 use std::collections::VecDeque;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const MOCK_DOH_SECRET: [u8; 32] = [0x37; 32];
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const MOCK_DOH_USER_ID: [u8; 16] = [0xaa; 16];
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn mock_doh_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -4030,46 +3974,6 @@ async fn start_mock_doh_server(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-async fn start_mock_doh_reality() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind mock REALITY");
-    let addr = listener.local_addr().expect("mock REALITY addr");
-    let server_config = Arc::new(
-        beam_core::tls::TlsServerConfig::new(
-            MOCK_DOH_SECRET,
-            vec!["0123456789abcdef".to_string()],
-            vec!["whatsapp.net".to_string()],
-            [0, 0, 0],
-            [255, 255, 255],
-            Some(Duration::from_secs(300)),
-            NetLocation {
-                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
-                port: 1,
-            },
-            Duration::from_secs(5),
-            TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
-            MOCK_DOH_USER_ID,
-        )
-        .expect("mock REALITY server config")
-        .with_allow_private_egress(true),
-    );
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                break;
-            };
-            let config = Arc::clone(&server_config);
-            tokio::spawn(async move {
-                let _ = beam_core::tls::handle_connection(sock, config).await;
-            });
-        }
-    });
-    (addr, task)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn mock_doh_interceptor(
     script: Vec<MockDohAction>,
     fallback: MockDohAction,
@@ -4081,23 +3985,13 @@ async fn mock_doh_interceptor(
 ) {
     let (cert, server_tls) = mock_doh_tls_material();
     let doh = start_mock_doh_server(server_tls, script, fallback).await;
-    let (reality_addr, reality_task) = start_mock_doh_reality().await;
-    let secret_key = aws_lc_rs::agreement::PrivateKey::from_private_key(
-        &aws_lc_rs::agreement::X25519,
-        &MOCK_DOH_SECRET,
-    )
-    .expect("mock REALITY secret");
-    let public: [u8; 32] = secret_key
-        .compute_public_key()
-        .expect("mock REALITY public")
-        .as_ref()
-        .try_into()
-        .expect("32-byte public key");
-    let reality =
-        beam_core::reality::RealityClientConfig::new(public, "0123456789abcdef", "whatsapp.net")
-            .expect("mock REALITY client config");
-    let mut client_cfg = BeamClientConfig::new(reality_addr, reality, MOCK_DOH_USER_ID);
-    client_cfg.handshake_timeout = Duration::from_secs(5);
+    let (_v2_addr, v2_config, server_task) =
+        crate::v2_transport::test_support::start_test_v2_server().await;
+    let transport = V2Transport::new(
+        v2_config,
+        None,
+        Arc::new(crate::stats::DropCounters::default()),
+    );
     let (tun_tx, tun_rx) = mpsc::channel(8);
     let mut dns_cfg = DnsConfig::new(DnsUpstream::Doh {
         host: "127.0.0.1".to_owned(),
@@ -4107,10 +4001,10 @@ async fn mock_doh_interceptor(
     dns_cfg.custom_root_certs = vec![cert];
     dns_cfg.query_timeout = Duration::from_secs(3);
     (
-        DnsInterceptor::new(client_cfg, dns_cfg, tun_tx),
+        DnsInterceptor::new(transport, dns_cfg, tun_tx),
         tun_rx,
         doh,
-        reality_task,
+        server_task,
     )
 }
 

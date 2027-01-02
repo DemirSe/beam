@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use beam_core::address::{Address, NetLocation};
-use beam_core::client::BeamClientConfig;
-use beam_core::reality::RealityClientConfig;
 use beam_tun::device::{MemoryTun, TunDevice};
 use beam_tun::{
     AcceptedTcpStream, DropCounters, ExcludeIps, NetStack, ProxyTcpStack, RoutePolicy,
@@ -19,24 +17,16 @@ use beam_tun::{
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 
+mod common;
+
 /// Sends one raw packet into the virtual host side of the TUN pair.
 async fn host_tun_send(tun: &mut MemoryTun, packet: &[u8]) {
     tun.send(packet).await.expect("send packet");
 }
 
-fn client_config() -> BeamClientConfig {
-    let reality =
-        RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net").expect("reality");
-    BeamClientConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
-        reality,
-        [2u8; 16],
-    )
-}
-
 fn engine_config() -> TunEngineConfig {
     TunEngineConfig {
-        client: client_config(),
+        transport: common::dummy_v2_config(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9)),
         route: RoutePolicy {
             reject_quic: false,
             drop_private_destinations: true,
@@ -151,11 +141,7 @@ async fn tcp_connection_limit_drops_are_counted_separately_from_route_drops() {
     let activity = Arc::new(TunnelActivity::new());
     let mut config = engine_config();
     config.max_tcp_connections = 1;
-    config.client = BeamClientConfig::new(
-        server_addr,
-        RealityClientConfig::new([1u8; 32], "0123456789abcdef", "whatsapp.net").expect("reality"),
-        [2u8; 16],
-    );
+    config.transport = common::dummy_v2_config(server_addr);
     let engine_task = tokio::spawn(run_tun_engine_with_activity(
         engine_tun,
         ProxyTcpStack::new(TcpStackConfig::default()),
@@ -330,13 +316,13 @@ async fn activity_reports_dial_failures_by_stage() {
         kind: beam_tun::DialFailureKind::Refused,
     });
     activity.record_dial_failure(beam_tun::DialFailure {
-        stage: beam_tun::DialFailureStage::RealityHandshake,
+        stage: beam_tun::DialFailureStage::TlsHandshake,
         kind: beam_tun::DialFailureKind::Other,
     });
     let failure = activity
         .recent_failure(Duration::from_secs(60))
         .expect("recent failure");
-    assert_eq!(failure.stage, beam_tun::DialFailureStage::RealityHandshake);
+    assert_eq!(failure.stage, beam_tun::DialFailureStage::TlsHandshake);
     assert_eq!(failure.kind, beam_tun::DialFailureKind::Other);
     assert_eq!(activity.dial_failure_count(), 2);
     assert_eq!(activity.consecutive_failure_count(), 2);
@@ -349,7 +335,7 @@ async fn activity_reports_dial_failures_by_stage() {
         activity
             .recent_failure(Duration::from_secs(60))
             .map(|f| f.stage),
-        Some(beam_tun::DialFailureStage::RealityHandshake),
+        Some(beam_tun::DialFailureStage::TlsHandshake),
         "the last failure stays visible for diagnostics"
     );
     assert_eq!(activity.recent_failure_streak(Duration::from_secs(60)), 0);

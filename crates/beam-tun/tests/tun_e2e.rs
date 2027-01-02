@@ -1,21 +1,14 @@
 //! Rootless end-to-end tests for `beam-tun`:
-//! raw IPv4 packets -> `MemoryTun` -> `TunEngine` (`ProxyTcpStack` / `UdpNatBridge`)
-//! -> `beam_core::client` (REALITY + VLESS + Vision / XUDP)
-//! -> `beam_core::tls::server::handle_connection`
+//! raw IPv4 packets -> `MemoryTun` -> `TunEngine` (`ProxyTcpStack` / v2 UDP bridge)
+//! -> `beam_core::v2::server::handle_connection`
 //! -> loopback TCP / UDP target.
 
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use beam_core::address::{Address, NetLocation};
-use beam_core::client::BeamClientConfig;
-use beam_core::reality::RealityClientConfig;
-use beam_core::tls::server::{TlsServerConfig, handle_connection};
-use beam_core::tls::{MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN};
 use beam_tun::device::{MemoryTun, TunDevice};
 use beam_tun::packet::{IP_PROTO_ICMP, IP_PROTO_UDP, build_ipv4_udp_packet, parse_ipv4, parse_udp};
 use beam_tun::{
@@ -31,52 +24,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-const SERVER_SECRET: [u8; 32] = [0x55; 32];
-const USER_ID: [u8; 16] = [0xbb; 16];
-const SHORT_ID_HEX: &str = "0123456789abcdef";
-const COVER_SNI: &str = "whatsapp.net";
-
-fn make_server_config(cover_port: u16) -> Arc<TlsServerConfig> {
-    Arc::new(
-        TlsServerConfig::new(
-            SERVER_SECRET,
-            vec![SHORT_ID_HEX.to_string()],
-            vec![COVER_SNI.to_string()],
-            [0, 0, 0],
-            [255, 255, 255],
-            Some(Duration::from_secs(300)),
-            NetLocation {
-                address: Address::Ipv4(Ipv4Addr::LOCALHOST),
-                port: cover_port,
-            },
-            Duration::from_secs(5),
-            TLS_RECORD_HEADER_LEN + MAX_RECORD_LEN,
-            USER_ID,
-        )
-        .expect("server config")
-        .with_allow_private_egress(true),
-    )
-}
-
-fn server_public_key() -> [u8; 32] {
-    let key = aws_lc_rs::agreement::PrivateKey::from_private_key(
-        &aws_lc_rs::agreement::X25519,
-        &SERVER_SECRET,
-    )
-    .expect("test server key");
-    key.compute_public_key()
-        .expect("test server public")
-        .as_ref()
-        .try_into()
-        .expect("32-byte public key")
-}
-
-fn make_client_config(beam_addr: SocketAddr) -> BeamClientConfig {
-    let pub_key = server_public_key();
-    let reality =
-        RealityClientConfig::new(pub_key, SHORT_ID_HEX, COVER_SNI).expect("reality client cfg");
-    BeamClientConfig::new(beam_addr, reality, USER_ID)
-}
+mod common;
 
 /// Minimal virtual IP device for the test client side of `MemoryTun`.
 struct ClientVirtDev {
@@ -149,26 +97,14 @@ async fn tun_tcp_through_beam_server() {
             let _ = sock.shutdown().await;
         });
 
-        // 2. Real `beam` server
-        let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind cover");
-        let cover_port = cover_listener.local_addr().expect("cover addr").port();
-        let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind beam");
-        let beam_addr = beam_listener.local_addr().expect("beam addr");
-        let srv_cfg = make_server_config(cover_port);
-        let server_task = tokio::spawn(async move {
-            let (sock, _) = beam_listener.accept().await.expect("accept beam");
-            handle_connection(sock, srv_cfg).await
-        });
+        // 2. In-process Beam v2 server
+        let (_beam_addr, v2_config, server_task) = common::start_test_v2_server().await;
 
         // 3. `beam-tun` engine over `MemoryTun` (allow loopback dst for test)
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(beam_addr),
+            transport: v2_config,
             route: RoutePolicy {
                 reject_quic: true,
                 drop_private_destinations: false,
@@ -213,7 +149,7 @@ async fn tun_tcp_through_beam_server() {
             .connect(iface.context(), remote, 45_000)
             .expect("virtual tcp connect");
 
-        let payload = b"hello from beam-tun over REALITY+Vision!";
+        let payload = b"hello from beam-tun over Beam v2!";
         let mut sent = false;
         let mut received = Vec::new();
         let start = Instant::now();
@@ -269,9 +205,8 @@ async fn tun_tcp_through_beam_server() {
         let _ = shutdown_tx.send(true);
         let _ = engine_task.await;
         drop(host_tun);
-        let _ = timeout(Duration::from_secs(3), server_task).await;
+        server_task.abort();
         let _ = timeout(Duration::from_secs(3), target_task).await;
-        drop(cover_listener);
     })
     .await
     .expect("tun_tcp_through_beam_server timed out");
@@ -291,26 +226,14 @@ async fn tun_udp_and_reject_quic_work_end_to_end() {
             target_udp.send_to(&buf[..n], peer).await.expect("udp send");
         });
 
-        // 2. Real `beam` server
-        let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind cover");
-        let cover_port = cover_listener.local_addr().expect("cover addr").port();
-        let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind beam");
-        let beam_addr = beam_listener.local_addr().expect("beam addr");
-        let srv_cfg = make_server_config(cover_port);
-        let server_task = tokio::spawn(async move {
-            let (sock, _) = beam_listener.accept().await.expect("accept beam");
-            handle_connection(sock, srv_cfg).await
-        });
+        // 2. In-process Beam v2 server
+        let (_beam_addr, v2_config, server_task) = common::start_test_v2_server().await;
 
         // 3. `beam-tun` engine
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(beam_addr),
+            transport: v2_config,
             route: RoutePolicy {
                 reject_quic: true,
                 drop_private_destinations: false,
@@ -344,13 +267,13 @@ async fn tun_udp_and_reject_quic_work_end_to_end() {
         assert_eq!(icmp_ip.payload[0], 3, "ICMP Destination Unreachable");
         assert_eq!(icmp_ip.payload[1], 3, "ICMP Port Unreachable");
 
-        // 4b. Test UDP echo through XUDP -> beam server -> loopback UDP target.
+        // 4b. Test UDP echo through v2 UDP -> beam server -> loopback UDP target.
         let udp_pkt = build_ipv4_udp_packet(
             Ipv4Addr::new(172, 19, 0, 1),
             52_000,
             Ipv4Addr::LOCALHOST,
             target_port,
-            b"hello-tun-xudp",
+            b"hello-tun-v2-udp",
         )
         .expect("udp pkt");
         host_tun.send(&udp_pkt).await.expect("send udp");
@@ -363,14 +286,13 @@ async fn tun_udp_and_reject_quic_work_end_to_end() {
         let reply_udp = parse_udp(reply_ip.payload).expect("parse reply udp");
         assert_eq!(reply_udp.src_port, target_port);
         assert_eq!(reply_udp.dst_port, 52_000);
-        assert_eq!(reply_udp.payload, b"hello-tun-xudp");
+        assert_eq!(reply_udp.payload, b"hello-tun-v2-udp");
 
         let _ = shutdown_tx.send(true);
         let _ = engine_task.await;
         drop(host_tun);
         let _ = timeout(Duration::from_secs(3), udp_task).await;
-        let _ = timeout(Duration::from_secs(3), server_task).await;
-        drop(cover_listener);
+        server_task.abort();
     })
     .await
     .expect("tun_udp_and_reject_quic_work_end_to_end timed out");
@@ -395,22 +317,10 @@ fn build_dns_query(tx_id: u16, name: &str) -> Vec<u8> {
 #[tokio::test]
 async fn tun_dns_lan_name_uses_tunnel_end_to_end() {
     timeout(Duration::from_secs(15), async {
-        // Real `beam` server (accepts the tunneled DoH dial, then cannot
-        // complete a DoH exchange to 1.1.1.1 in this sandbox, so the
-        // interceptor must answer SERVFAIL rather than any local answer).
-        let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind cover");
-        let cover_port = cover_listener.local_addr().expect("cover addr").port();
-        let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind beam");
-        let beam_addr = beam_listener.local_addr().expect("beam addr");
-        let srv_cfg = make_server_config(cover_port);
-        let server_task = tokio::spawn(async move {
-            let (sock, _) = beam_listener.accept().await.expect("accept beam");
-            handle_connection(sock, srv_cfg).await
-        });
+        // In-process v2 server: the tunneled DoH dial cannot complete a DoH
+        // exchange to 1.1.1.1 in this sandbox, so the interceptor must answer
+        // SERVFAIL rather than any local answer.
+        let (_beam_addr, v2_config, server_task) = common::start_test_v2_server().await;
 
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -421,7 +331,7 @@ async fn tun_dns_lan_name_uses_tunnel_end_to_end() {
         });
         dns_cfg.query_timeout = Duration::from_millis(500);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(beam_addr),
+            transport: v2_config,
             route: RoutePolicy {
                 reject_quic: true,
                 drop_private_destinations: true,
@@ -465,8 +375,7 @@ async fn tun_dns_lan_name_uses_tunnel_end_to_end() {
         let _ = shutdown_tx.send(true);
         let _ = engine_task.await;
         drop(host_tun);
-        let _ = timeout(Duration::from_secs(3), server_task).await;
-        drop(cover_listener);
+        server_task.abort();
     })
     .await
     .expect("tun_dns_lan_name_uses_tunnel_end_to_end timed out");
@@ -481,7 +390,7 @@ async fn tun_ipv6_quic_reject_end_to_end() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
+            transport: common::dummy_v2_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
             route: RoutePolicy {
                 reject_quic: true,
                 drop_private_destinations: false,
@@ -555,32 +464,13 @@ async fn tun_tcp_recovers_after_network_reset() {
             }
         });
 
-        let cover_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind cover");
-        let cover_port = cover_listener.local_addr().expect("cover addr").port();
-        let beam_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind beam");
-        let beam_addr = beam_listener.local_addr().expect("beam addr");
-        let srv_cfg = make_server_config(cover_port);
-        let server_task = tokio::spawn(async move {
-            loop {
-                let Ok((sock, _)) = beam_listener.accept().await else {
-                    break;
-                };
-                let cfg = Arc::clone(&srv_cfg);
-                tokio::spawn(async move {
-                    let _ = handle_connection(sock, cfg).await;
-                });
-            }
-        });
+        let (_beam_addr, v2_config, server_task) = common::start_test_v2_server().await;
 
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (reset_tx, reset_rx) = watch::channel(0u64);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(beam_addr),
+            transport: v2_config,
             route: RoutePolicy {
                 reject_quic: true,
                 drop_private_destinations: false,
@@ -710,7 +600,6 @@ async fn tun_tcp_recovers_after_network_reset() {
         drop(host_tun);
         server_task.abort();
         target_task.abort();
-        drop(cover_listener);
     })
     .await
     .expect("tun_tcp_recovers_after_network_reset timed out");
@@ -728,7 +617,7 @@ async fn tun_ipv6_destinations_rejected_end_to_end() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 128);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
+            transport: common::dummy_v2_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
             route: RoutePolicy {
                 reject_quic: true,
                 drop_private_destinations: false,
@@ -805,7 +694,7 @@ async fn tun_unreassemblable_udp_fragment_gets_one_frag_needed_reply() {
         let (engine_tun, mut host_tun) = MemoryTun::pair(1500, 8);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let engine_cfg = TunEngineConfig {
-            client: make_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
+            transport: common::dummy_v2_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 9))),
             route: RoutePolicy {
                 reject_quic: false,
                 drop_private_destinations: false,
