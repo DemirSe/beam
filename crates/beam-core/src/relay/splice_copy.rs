@@ -84,6 +84,11 @@ fn sink_write_units(bytes: usize) -> u64 {
         .div_ceil(SINK_WRITE_UNIT_BYTES)
 }
 
+/// Adds the write units for one successful sink `splice(2)`.
+fn add_sink_write_units(total: &mut u64, moved: usize) {
+    *total = total.saturating_add(sink_write_units(moved));
+}
+
 /// Tracks when a non-waiting relay loop must yield to the executor.
 ///
 /// Only drained bytes count toward `WORK_PER_ROUND`; fill bytes are already
@@ -449,6 +454,38 @@ pub async fn copy_one_way_async(
     config: &RelayConfig,
     activity_clock: Option<&RelayActivity>,
 ) -> io::Result<RelayStats> {
+    copy_one_way_async_inner(source, sink, config, activity_clock, None).await
+}
+
+/// Copies one direction like [`copy_one_way_async`], and sets
+/// `write_limit_signal` as soon as the configured `max_writes` cap is reached
+/// (even if a later drain/shutdown error delays the returned stats). Callers
+/// can use one shared flag across both directions to observe a cap hit when a
+/// sibling direction errors first.
+pub async fn copy_one_way_async_with_write_limit_signal(
+    source: OwnedFd,
+    sink: OwnedFd,
+    config: &RelayConfig,
+    activity_clock: Option<&RelayActivity>,
+    write_limit_signal: &AtomicBool,
+) -> io::Result<RelayStats> {
+    copy_one_way_async_inner(
+        source,
+        sink,
+        config,
+        activity_clock,
+        Some(write_limit_signal),
+    )
+    .await
+}
+
+async fn copy_one_way_async_inner(
+    source: OwnedFd,
+    sink: OwnedFd,
+    config: &RelayConfig,
+    activity_clock: Option<&RelayActivity>,
+    write_limit_signal: Option<&AtomicBool>,
+) -> io::Result<RelayStats> {
     config.validate()?;
 
     // `OwnedFd` owns its descriptor for its full lifetime, satisfying Tokio's
@@ -480,13 +517,25 @@ pub async fn copy_one_way_async(
 
     let mut direction = Direction::new(source, sink, pipe_read, pipe_write, pipe_capacity);
     let mut stats = RelayStats::default();
-    let result = run_one_way_async(&mut direction, &mut stats, config, activity_clock).await;
+    let result = run_one_way_async(
+        &mut direction,
+        &mut stats,
+        config,
+        activity_clock,
+        write_limit_signal,
+    )
+    .await;
 
     stats.bytes_a_to_b = direction.bytes;
     stats.writes = direction.writes;
     stats.write_limit_reached = config
         .max_writes
         .is_some_and(|limit| direction.writes >= limit);
+    if stats.write_limit_reached
+        && let Some(signal) = write_limit_signal
+    {
+        signal.store(true, Ordering::Release);
+    }
     let bytes_per_splice = stats
         .bytes_a_to_b
         .checked_div(stats.splice_calls)
@@ -520,6 +569,7 @@ async fn run_one_way_async(
     stats: &mut RelayStats,
     config: &RelayConfig,
     activity_clock: Option<&RelayActivity>,
+    write_limit_signal: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut committed = 0_u64;
     let mut last_activity = Instant::now();
@@ -560,6 +610,9 @@ async fn run_one_way_async(
             .is_some_and(|limit| direction.writes >= limit)
         {
             direction.read_done = true;
+            if let Some(signal) = write_limit_signal {
+                signal.store(true, Ordering::Release);
+            }
         }
         if !direction.read_done && !direction.pipe_full && !direction.source_would_block {
             let moved = fill_async(
@@ -589,6 +642,9 @@ async fn run_one_way_async(
             .is_some_and(|limit| direction.writes >= limit)
         {
             direction.read_done = true;
+            if let Some(signal) = write_limit_signal {
+                signal.store(true, Ordering::Release);
+            }
         }
 
         maybe_shutdown(direction, stats, config)?;
@@ -954,7 +1010,7 @@ fn drain_async(
                     in_pipe_now = in_pipe_now.saturating_sub(moved);
                     remaining = remaining.saturating_sub(moved);
                     total_moved = total_moved.saturating_add(moved);
-                    total_units = total_units.saturating_add(sink_write_units(moved));
+                    add_sink_write_units(&mut total_units, moved);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if total_moved == 0 {
@@ -1052,8 +1108,8 @@ fn inactivity_limit(config: &RelayConfig, shutting_down: bool) -> Duration {
 mod tests {
     use super::{
         DEFAULT_PIPE_SIZE, Direction, MAX_PIPE_SIZE, MAX_ROUNDS_WITHOUT_YIELD, MIN_PIPE_SIZE,
-        RelayActivity, RelayConfig, RelayStats, WORK_PER_ROUND, YieldBudget, copy_one_way_async,
-        drain_async, fill_async, pipe_room, pipe_size_for_budget,
+        RelayActivity, RelayConfig, RelayStats, WORK_PER_ROUND, YieldBudget, add_sink_write_units,
+        copy_one_way_async, drain_async, fill_async, pipe_room, pipe_size_for_budget,
     };
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -1116,6 +1172,19 @@ mod tests {
             .await
             .expect("relay did not finish within the test deadline")
             .expect("relay task panicked")
+    }
+
+    #[test]
+    fn per_splice_write_units_count_multiple_partial_splices() {
+        let mut total = 0_u64;
+        add_sink_write_units(&mut total, 8 * 1024);
+        add_sink_write_units(&mut total, 8 * 1024);
+        assert_eq!(
+            total, 2,
+            "two 8 KiB splices must count 2 units, not one 16 KiB batch unit"
+        );
+        add_sink_write_units(&mut total, 20 * 1024);
+        assert_eq!(total, 4);
     }
 
     #[tokio::test]

@@ -1320,7 +1320,7 @@ async fn run_ktls_direct_relay_with_limit(
 ) -> KtlsRelayOutcome {
     use std::os::fd::AsRawFd;
 
-    use crate::relay::{RelayActivity, RelayConfig, copy_one_way_async};
+    use crate::relay::{RelayActivity, RelayConfig, copy_one_way_async_with_write_limit_signal};
 
     enum DirectionError {
         RecordLimit,
@@ -1335,12 +1335,19 @@ async fn run_ktls_direct_relay_with_limit(
         .with_shutdown_timeout(idle_timeout.min(DIRECT_SHUTDOWN_TIMEOUT_CAP))
         .with_pipe_size(pipe_size);
     let activity = RelayActivity::new();
+    let write_limit_signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let up = async {
         let (source, sink) = clone_splice_fds(&client, &target).map_err(DirectionError::Io)?;
-        let stats = copy_one_way_async(source, sink, &relay_config, Some(&activity))
-            .await
-            .map_err(DirectionError::Io)?;
+        let stats = copy_one_way_async_with_write_limit_signal(
+            source,
+            sink,
+            &relay_config,
+            Some(&activity),
+            &write_limit_signal,
+        )
+        .await
+        .map_err(DirectionError::Io)?;
         if stats.write_limit_reached {
             Err(DirectionError::RecordLimit)
         } else {
@@ -1349,9 +1356,15 @@ async fn run_ktls_direct_relay_with_limit(
     };
     let down = async {
         let (source, sink) = clone_splice_fds(&target, &client).map_err(DirectionError::Io)?;
-        let stats = copy_one_way_async(source, sink, &relay_config, Some(&activity))
-            .await
-            .map_err(DirectionError::Io)?;
+        let stats = copy_one_way_async_with_write_limit_signal(
+            source,
+            sink,
+            &relay_config,
+            Some(&activity),
+            &write_limit_signal,
+        )
+        .await
+        .map_err(DirectionError::Io)?;
         if stats.write_limit_reached {
             Err(DirectionError::RecordLimit)
         } else {
@@ -1359,30 +1372,39 @@ async fn run_ktls_direct_relay_with_limit(
         }
     };
 
-    match tokio::try_join!(up, down) {
+    let outcome = match tokio::try_join!(up, down) {
         Ok(_) => KtlsRelayOutcome::Completed,
-        Err(DirectionError::RecordLimit) => {
-            huge_targets.mark(target_addr);
-            tracing::debug!(
-                ?target_addr,
-                record_limit,
-                "direct kTLS relay reached record cap; marking target huge"
-            );
-            // Abort both sides with RST instead of presenting a clean FIN.
-            let _ = client.set_zero_linger();
-            let _ = target.set_zero_linger();
-            KtlsRelayOutcome::RecordLimit
-        }
+        Err(DirectionError::RecordLimit) => KtlsRelayOutcome::RecordLimit,
         Err(DirectionError::Io(error)) => {
-            // A post-Ack TLS control record appears here as a kTLS read error
-            // (for example splice EINVAL), or an idle/shutdown deadline
-            // elapsed. Close both sides instead of risking key-state desync.
-            tracing::debug!(%error, "direct kTLS relay ended with error/idle");
-            let _ = beam_sys::shutdown_write(client_fd);
-            let _ = beam_sys::shutdown_write(target_fd);
-            KtlsRelayOutcome::Completed
+            if write_limit_signal.load(std::sync::atomic::Ordering::Acquire) {
+                // A sibling error cancelled the capped direction while its
+                // final drain was blocked. The cap still wins.
+                tracing::debug!(%error, "direct kTLS relay sibling error after record cap");
+                KtlsRelayOutcome::RecordLimit
+            } else {
+                // A post-Ack TLS control record appears here as a kTLS read
+                // error (for example splice EINVAL), or an idle/shutdown
+                // deadline elapsed. Close both sides instead of risking
+                // key-state desync.
+                tracing::debug!(%error, "direct kTLS relay ended with error/idle");
+                let _ = beam_sys::shutdown_write(client_fd);
+                let _ = beam_sys::shutdown_write(target_fd);
+                KtlsRelayOutcome::Completed
+            }
         }
+    };
+    if outcome == KtlsRelayOutcome::RecordLimit {
+        huge_targets.mark(target_addr);
+        tracing::debug!(
+            ?target_addr,
+            record_limit,
+            "direct kTLS relay reached record cap; marking target huge"
+        );
+        // Abort both sides with RST instead of presenting a clean FIN.
+        let _ = client.set_zero_linger();
+        let _ = target.set_zero_linger();
     }
+    outcome
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2340,6 +2362,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ktls_record_cap_wins_over_sibling_error_and_marks_huge() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind loopback pair");
+            let addr = listener.local_addr().expect("pair addr");
+            let connect = TcpStream::connect(addr);
+            let (connected, accepted) = tokio::join!(connect, listener.accept());
+            let client = connected.expect("connect loopback pair");
+            let (server, _) = accepted.expect("accept loopback pair");
+            (client, server)
+        }
+
+        let (client, client_peer) = pair().await;
+        let (target, mut target_peer) = pair().await;
+        let target_addr = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
+        let huge = HugeTargetTable::new();
+        let writer = tokio::spawn(async move {
+            let _ = target_peer.write_all(&vec![0x5a_u8; 512 * 1024]).await;
+            target_peer
+        });
+        let relay = super::run_ktls_direct_relay_with_limit(
+            client,
+            target,
+            &target_addr,
+            Duration::from_secs(5),
+            1,
+            64 * 1024,
+            &huge,
+        );
+        // Let the capped direction reach its limit and block in the final
+        // drain, then reset the client peer so the sibling direction errors.
+        let reset = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = client_peer.set_zero_linger();
+            drop(client_peer);
+        };
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(relay, reset) })
+                .await
+                .expect("sibling-error relay must finish promptly");
+        assert_eq!(outcome, KtlsRelayOutcome::RecordLimit);
+        assert!(huge.is_huge(&target_addr));
+        writer.abort();
+    }
+
+    #[tokio::test]
     async fn client_ktls_record_cap_marks_target_and_errors_both_directions() {
         use std::sync::Arc;
 
@@ -2787,8 +2859,8 @@ mod record_cap_tests {
     use std::task::{Context, Poll};
 
     use super::{
-        DIRECT_KTLS_MAX_RECORDS, DIRECT_TLS_RECORD_BYTES, RelayActivity, copy_one_way_plain,
-        record_count_for_bytes, record_write_allowance, write_all_with_idle,
+        DIRECT_KTLS_MAX_RECORDS, DIRECT_KTLS_PIPE_SIZE, DIRECT_TLS_RECORD_BYTES, RelayActivity,
+        copy_one_way_plain, record_count_for_bytes, record_write_allowance, write_all_with_idle,
     };
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -2798,7 +2870,9 @@ mod record_cap_tests {
         assert_eq!(DIRECT_KTLS_MAX_RECORDS, 12_000_000);
         const {
             assert!(DIRECT_KTLS_MAX_RECORDS < (1 << 24));
-            assert!((1 << 24) - DIRECT_KTLS_MAX_RECORDS > 4_700_000);
+            let headroom = (1 << 24) - DIRECT_KTLS_MAX_RECORDS;
+            // Worst-case soft-cap overshoot is one pipe chunk in write units.
+            assert!(headroom - DIRECT_KTLS_PIPE_SIZE as u64 >= 4_646_144);
         }
         let suite = rustls::crypto::aws_lc_rs::default_provider()
             .cipher_suites
