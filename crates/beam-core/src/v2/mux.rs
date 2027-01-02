@@ -33,7 +33,7 @@ use super::frame::{
 use super::keepalive::{
     AdaptiveKeepalive, DEFAULT_MAX_CONSECUTIVE_HIGH, HybridChannelTracker, PowerState,
 };
-use super::socket_budget::{ProgressWindow, SocketBudgetGuard};
+use super::socket_budget::SocketBudgetGuard;
 use super::{BULK_THRESHOLD_BYTES, MAX_FRAME_PAYLOAD, MAX_TARGET_LEN};
 
 /// Bounded outbound frame queue capacity per priority lane.
@@ -1456,28 +1456,6 @@ fn release_socket_guard(guard: &Mutex<Option<SocketBudgetGuard>>) {
     drop(taken);
 }
 
-fn refresh_socket_guard(
-    guard: &Mutex<Option<SocketBudgetGuard>>,
-    rx_bytes: u64,
-    rx_elapsed: Duration,
-    tx_bytes: u64,
-    tx_elapsed: Duration,
-) {
-    let mut guard = guard
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(guard) = guard.as_mut() {
-        guard.refresh(rx_bytes, rx_elapsed, tx_bytes, tx_elapsed);
-    }
-}
-
-fn frame_data_bytes(frame: &Frame) -> usize {
-    match frame {
-        Frame::StreamData { data, .. } | Frame::UdpDatagram { data, .. } => data.len(),
-        _ => 0,
-    }
-}
-
 struct LaneState {
     outbound: OutboundSender,
     closer: CloseDelivery,
@@ -1554,13 +1532,11 @@ impl LaneState {
         let writer_write_waiters = Arc::clone(&write_waiters);
         let socket_guard = Arc::new(Mutex::new(socket_guard));
         let writer_socket_guard = Arc::clone(&socket_guard);
-        let reader_socket_guard = Arc::clone(&socket_guard);
         let writer_task = tokio::spawn(async move {
             const MAX_PARTS: usize = WRITER_BATCH_MAX_FRAMES * 2;
             let mut headers = Vec::with_capacity(256);
             let mut batch: Vec<Frame> = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
             let mut ping_seqs = Vec::with_capacity(WRITER_BATCH_MAX_FRAMES);
-            let mut writer_progress = ProgressWindow::new();
             let write_deadline = tokio::time::sleep(io_timeout);
             tokio::pin!(write_deadline);
             'writer: loop {
@@ -1683,15 +1659,6 @@ impl LaneState {
                 if !completed {
                     break;
                 }
-                if let Some((progressed, elapsed)) = writer_progress.record(batch_bytes) {
-                    refresh_socket_guard(
-                        &writer_socket_guard,
-                        0,
-                        Duration::ZERO,
-                        progressed as u64,
-                        elapsed,
-                    );
-                }
                 if !ping_seqs.is_empty() {
                     let Ok(mut waiters) = writer_write_waiters.lock() else {
                         break;
@@ -1723,7 +1690,6 @@ impl LaneState {
         let reader_task = tokio::spawn(async move {
             let mut reader = reader;
             let mut read_buf = Vec::with_capacity(128);
-            let mut reader_progress = ProgressWindow::new();
             loop {
                 let frame = tokio::select! {
                     biased;
@@ -1735,17 +1701,6 @@ impl LaneState {
                 };
                 if frame.validate_for_channel(channel).is_err() {
                     break;
-                }
-                if let Some((progressed, elapsed)) =
-                    reader_progress.record(frame_data_bytes(&frame))
-                {
-                    refresh_socket_guard(
-                        &reader_socket_guard,
-                        progressed as u64,
-                        elapsed,
-                        0,
-                        Duration::ZERO,
-                    );
                 }
                 handle_inbound_frame(frame, &reader_streams, &reader_pings, &reader_closer).await;
             }
@@ -6405,34 +6360,68 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lane_progress_refreshes_socket_guard_for_reader_and_writer() {
+    async fn lane_progress_keeps_fixed_socket_caps() {
         use std::net::TcpStream;
         use std::os::fd::AsRawFd;
 
-        use crate::v2::frame::write_frame;
-        use crate::v2::socket_budget::{REFRESH_BYTES_THRESHOLD, SocketBudget};
+        use crate::v2::frame::{read_frame_with_buf, write_frame};
+        use crate::v2::socket_budget::{SocketBudget, initial_lowat};
+        use beam_sys::{get_tcp_notsent_lowat, get_udp_recv_buffer, get_udp_send_buffer};
+
+        const PROGRESS_FRAMES: usize = 20;
+
+        fn read_sysctl(name: &str) -> usize {
+            std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(212_992)
+        }
+
+        fn fixed_caps(fd: std::os::fd::RawFd) -> (usize, usize, u32) {
+            (
+                get_udp_recv_buffer(fd).expect("read recv"),
+                get_udp_send_buffer(fd).expect("read send"),
+                get_tcp_notsent_lowat(fd).expect("read lowat"),
+            )
+        }
 
         let listener =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
         let addr = listener.local_addr().expect("loopback addr");
         let tcp = TcpStream::connect(addr).expect("connect loopback");
         let (_peer, _) = listener.accept().expect("accept loopback");
-        let budget = Arc::new(SocketBudget::new());
+        let fd = tcp.as_raw_fd();
+        let budget = Arc::new(SocketBudget::with_budgets(64 * 1024, 32 * 1024));
         let guard = budget
-            .register(tcp.as_raw_fd(), ChannelKind::Control)
+            .register(fd, ChannelKind::Bulk)
             .expect("register socket");
-        let (server_stream, mut client_stream) = tokio::io::duplex(REFRESH_BYTES_THRESHOLD * 4);
+        let initial = fixed_caps(fd);
+        let expected_recv = (64 * 1024).min(read_sysctl("rmem_max") * 2);
+        let expected_send = (32 * 1024).min(read_sysctl("wmem_max") * 2);
+        assert!(
+            initial.0.abs_diff(expected_recv) <= 4096,
+            "unexpected lane recv cap: {} vs {expected_recv}",
+            initial.0
+        );
+        assert!(
+            initial.1.abs_diff(expected_send) <= 4096,
+            "unexpected lane send cap: {} vs {expected_send}",
+            initial.1
+        );
+        assert_eq!(initial.2, initial_lowat(ChannelKind::Bulk));
+
+        let (server_stream, mut client_stream) = tokio::io::duplex(2 * 1024 * 1024);
         let (reader, writer) = tokio::io::split(server_stream);
         let lane = LaneState::spawn_parts_with_power(
             reader,
             writer,
             Duration::from_secs(5),
             Arc::new(KeepalivePower::new()),
-            ChannelKind::Control,
+            ChannelKind::Bulk,
             Some(guard),
         );
         let frame_data = || Bytes::from(vec![0x5a; crate::v2::MAX_FRAME_PAYLOAD]);
-        for _ in 0..16 {
+        for _ in 0..PROGRESS_FRAMES {
             lane.outbound
                 .send(Frame::StreamData {
                     stream_id: 1,
@@ -6441,22 +6430,35 @@ mod tests {
                 .await
                 .expect("queue outbound data");
         }
-        let refresh_count = || {
-            lane.socket_guard
-                .lock()
-                .expect("guard lock")
-                .as_ref()
-                .map_or(0, SocketBudgetGuard::refresh_count)
-        };
+        let mut read_buf = Vec::with_capacity(128);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while refresh_count() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            for _ in 0..PROGRESS_FRAMES {
+                let frame = read_frame_with_buf(&mut client_stream, &mut read_buf)
+                    .await
+                    .expect("read outbound frame")
+                    .expect("outbound frame present");
+                assert!(matches!(frame, Frame::StreamData { .. }));
             }
         })
         .await
-        .expect("writer progress must refresh the socket budget");
-        let writer_refreshes = refresh_count();
-        for _ in 0..16 {
+        .expect("writer must process more than 256 KiB");
+        assert_eq!(
+            fixed_caps(fd),
+            initial,
+            "mux writer progress must not change socket caps"
+        );
+
+        let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(PROGRESS_FRAMES + 4);
+        lane.streams.lock().expect("streams lock").insert(
+            1,
+            StreamEntry {
+                kind: StreamKind::Tcp,
+                tx: stream_tx,
+                closed: Arc::new(AtomicBool::new(false)),
+                close_code: Arc::new(OnceLock::new()),
+            },
+        );
+        for _ in 0..PROGRESS_FRAMES {
             write_frame(
                 &mut client_stream,
                 &Frame::StreamData {
@@ -6468,12 +6470,23 @@ mod tests {
             .expect("write inbound frame");
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while refresh_count() <= writer_refreshes {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            for _ in 0..PROGRESS_FRAMES {
+                match stream_rx.recv().await {
+                    Some(StreamEvent::Data(data)) => {
+                        assert_eq!(data.len(), crate::v2::MAX_FRAME_PAYLOAD);
+                    }
+                    Some(_) => panic!("expected stream data event"),
+                    None => panic!("stream event channel closed"),
+                }
             }
         })
         .await
-        .expect("reader progress must refresh the socket budget");
+        .expect("reader must process more than 256 KiB");
+        assert_eq!(
+            fixed_caps(fd),
+            initial,
+            "mux reader progress must not change socket caps"
+        );
         lane.abort();
     }
 

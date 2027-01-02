@@ -34,7 +34,7 @@ use super::frame::{
 use super::server::{
     V2ServerConfig, apply_push_keepalive, dial_tcp, tcp_stream_idle_timeout_for_port,
 };
-use super::socket_budget::{ProgressWindow, SocketBudgetGuard};
+use super::socket_budget::SocketBudgetGuard;
 
 /// Write-unit cap for client kTLS TX (exact) and each server kTLS relay
 /// direction (soft cap with at most one final pipe chunk overshoot).
@@ -540,9 +540,7 @@ pub struct V2DirectTcpStream {
     failed: Option<&'static str>,
     target: TargetAddr,
     huge_targets: Arc<HugeTargetTable>,
-    socket_guard: Option<SocketBudgetGuard>,
-    rx_progress: ProgressWindow,
-    tx_progress: ProgressWindow,
+    _socket_guard: Option<SocketBudgetGuard>,
 }
 
 impl std::fmt::Debug for V2DirectTcpStream {
@@ -571,9 +569,7 @@ impl V2DirectTcpStream {
             failed: None,
             target,
             huge_targets,
-            socket_guard,
-            rx_progress: ProgressWindow::new(),
-            tx_progress: ProgressWindow::new(),
+            _socket_guard: socket_guard,
         }
     }
 
@@ -617,7 +613,7 @@ impl V2DirectTcpStream {
         self.failed = Some("direct kTLS record cap reached");
         self.write_closed = true;
         let old = std::mem::replace(&mut self.stream, ClientDirectTransport::Closed);
-        self.socket_guard = None;
+        self._socket_guard = None;
         #[cfg(target_os = "linux")]
         if let ClientDirectTransport::Ktls(tcp) = &old {
             let _ = tcp.set_zero_linger();
@@ -657,10 +653,6 @@ impl AsyncRead for V2DirectTcpStream {
                 let added = buf.filled().len().saturating_sub(before);
                 if added == 0 {
                     this.read_eof = true;
-                } else if let Some((progressed, elapsed)) = this.rx_progress.record(added)
-                    && let Some(guard) = &this.socket_guard
-                {
-                    guard.refresh(progressed as u64, elapsed, 0, Duration::ZERO);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -722,11 +714,6 @@ impl AsyncWrite for V2DirectTcpStream {
                     this.records_written = this
                         .records_written
                         .saturating_add(record_count_for_bytes(written));
-                }
-                if let Some((progressed, elapsed)) = this.tx_progress.record(written)
-                    && let Some(guard) = &this.socket_guard
-                {
-                    guard.refresh(0, Duration::ZERO, progressed as u64, elapsed);
                 }
                 Poll::Ready(Ok(written))
             }
@@ -3110,27 +3097,60 @@ mod record_cap_tests {
 mod socket_budget_tests {
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
-    use std::time::Duration;
 
+    use beam_sys::{get_tcp_notsent_lowat, get_udp_recv_buffer, get_udp_send_buffer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{ClientDirectTransport, HugeTargetTable, V2DirectTcpStream};
     use crate::v2::frame::{ChannelKind, TargetAddr};
-    use crate::v2::socket_budget::{REFRESH_BYTES_THRESHOLD, SocketBudget};
+    use crate::v2::socket_budget::{SocketBudget, initial_lowat};
+
+    const PROGRESS_BYTES: usize = 256 * 1024 + 1024;
+
+    fn read_sysctl(name: &str) -> usize {
+        std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(212_992)
+    }
+
+    fn fixed_caps(fd: std::os::fd::RawFd) -> (usize, usize, u32) {
+        (
+            get_udp_recv_buffer(fd).expect("read recv"),
+            get_udp_send_buffer(fd).expect("read send"),
+            get_tcp_notsent_lowat(fd).expect("read lowat"),
+        )
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn direct_stream_progress_refreshes_socket_budget() {
+    async fn direct_stream_progress_keeps_fixed_socket_caps() {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind loopback");
         let addr = listener.local_addr().expect("loopback addr");
         let client = TcpStream::connect(addr).await.expect("connect loopback");
         let (mut peer, _) = listener.accept().await.expect("accept loopback");
-        let budget = Arc::new(SocketBudget::new());
+        let fd = client.as_raw_fd();
+        let budget = Arc::new(SocketBudget::with_budgets(64 * 1024, 32 * 1024));
         let guard = budget
-            .register(client.as_raw_fd(), ChannelKind::Direct)
+            .register(fd, ChannelKind::Direct)
             .expect("register direct socket");
+        let initial = fixed_caps(fd);
+        let expected_recv = (64 * 1024).min(read_sysctl("rmem_max") * 2);
+        let expected_send = (32 * 1024).min(read_sysctl("wmem_max") * 2);
+        assert!(
+            initial.0.abs_diff(expected_recv) <= 4096,
+            "unexpected Direct recv cap: {} vs {expected_recv}",
+            initial.0
+        );
+        assert!(
+            initial.1.abs_diff(expected_send) <= 4096,
+            "unexpected Direct send cap: {} vs {expected_send}",
+            initial.1
+        );
+        assert_eq!(initial.2, initial_lowat(ChannelKind::Direct));
+
         let target = TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST, 443);
         let mut stream = V2DirectTcpStream::new(
             ClientDirectTransport::Ktls(client),
@@ -3138,44 +3158,27 @@ mod socket_budget_tests {
             Arc::new(HugeTargetTable::new()),
             Some(guard),
         );
-        let len = REFRESH_BYTES_THRESHOLD + 1024;
-        let payload = vec![0x5a_u8; len];
+        let payload = vec![0x5a_u8; PROGRESS_BYTES];
         let peer_task = tokio::spawn(async move {
-            let mut received = vec![0u8; len];
+            let mut received = vec![0u8; PROGRESS_BYTES];
             peer.read_exact(&mut received).await.expect("peer read");
-            let reply = vec![0x33u8; len];
+            let reply = vec![0x33u8; PROGRESS_BYTES];
             peer.write_all(&reply).await.expect("peer write");
             peer
         });
         stream.write_all(&payload).await.expect("stream write");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while stream
-                .socket_guard
-                .as_ref()
-                .is_none_or(|guard| guard.refresh_count() == 0)
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("Direct write progress must refresh the socket budget");
-        let write_refreshes = stream
-            .socket_guard
-            .as_ref()
-            .map_or(0, |guard| guard.refresh_count());
-        let mut received = vec![0u8; len];
+        assert_eq!(
+            fixed_caps(fd),
+            initial,
+            "Direct write progress must not change socket caps"
+        );
+        let mut received = vec![0u8; PROGRESS_BYTES];
         stream.read_exact(&mut received).await.expect("stream read");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while stream
-                .socket_guard
-                .as_ref()
-                .is_none_or(|guard| guard.refresh_count() <= write_refreshes)
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("Direct read progress must refresh the socket budget");
+        assert_eq!(
+            fixed_caps(fd),
+            initial,
+            "Direct read progress must not change socket caps"
+        );
         let _peer = peer_task.await.expect("peer task");
     }
 }

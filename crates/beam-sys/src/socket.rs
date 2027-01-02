@@ -358,22 +358,6 @@ pub fn decode_tcp_info(bytes: &[u8]) -> TcpInfoSnapshot {
     }
 }
 
-/// Computes an adaptive socket buffer cap of 1.25 times the BDP in bytes.
-///
-/// The BDP uses `min_rtt_us` when it is nonzero and falls back to `rtt_us`
-/// otherwise. Throughput is in bytes per second. Arithmetic saturates; a zero
-/// RTT or zero throughput returns zero.
-#[must_use]
-pub fn bdp_cap_bytes(min_rtt_us: u32, rtt_us: u32, bytes_per_second: u64) -> u64 {
-    let rtt_us = if min_rtt_us > 0 { min_rtt_us } else { rtt_us };
-    if rtt_us == 0 || bytes_per_second == 0 {
-        return 0;
-    }
-    let bdp = u128::from(bytes_per_second).saturating_mul(u128::from(rtt_us)) / 1_000_000;
-    let target = bdp.saturating_mul(5) / 4;
-    u64::try_from(target).unwrap_or(u64::MAX)
-}
-
 /// Reads a `TCP_INFO` snapshot for `fd` using the Linux 6.1 232-byte layout.
 ///
 /// The kernel may return fewer bytes on older kernels or append fields on
@@ -832,8 +816,8 @@ fn setsockopt_int(
 #[cfg(test)]
 mod tests {
     use super::{
-        AcceptError, bdp_cap_bytes, decode_sockopt_int, decode_tcp_info, get_ipv6_v6only,
-        get_tcp_congestion, get_tcp_info, get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg,
+        AcceptError, decode_sockopt_int, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion,
+        get_tcp_info, get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg,
         get_tcp_notsent_lowat, get_tcp_user_timeout, get_udp_recv_buffer, getsockopt_int,
         set_reuse_addr, set_tcp_congestion, set_tcp_fastopen, set_tcp_fastopen_connect,
         set_tcp_keepalive, set_tcp_keepcnt, set_tcp_max_pacing_rate, set_tcp_maxseg,
@@ -893,19 +877,6 @@ mod tests {
 
     fn put_u64(bytes: &mut [u8; super::TCP_INFO_V61_LEN], offset: usize, value: u64) {
         bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
-    }
-
-    #[test]
-    fn bdp_cap_is_one_and_a_quarter_bdp_with_fallbacks() {
-        assert_eq!(bdp_cap_bytes(1_000_000, 2_000_000, 1_000_000), 1_250_000);
-        assert_eq!(bdp_cap_bytes(0, 2_000_000, 100_000), 250_000);
-        assert_eq!(bdp_cap_bytes(1_000_000, 2_000_000, 100_000), 125_000);
-        assert_eq!(bdp_cap_bytes(0, 0, 1_000_000), 0);
-        assert_eq!(bdp_cap_bytes(1_000_000, 0, 0), 0);
-        // Saturation must not panic on extreme RTT/throughput values.
-        assert_eq!(bdp_cap_bytes(u32::MAX, 0, u64::MAX), u64::MAX);
-        assert_eq!(bdp_cap_bytes(0, u32::MAX, u64::MAX), u64::MAX);
-        assert!(bdp_cap_bytes(1, 0, u64::MAX) > 0);
     }
 
     #[test]

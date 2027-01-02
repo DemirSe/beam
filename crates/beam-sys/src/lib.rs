@@ -122,7 +122,7 @@ pub use poll::{PollEvents, PollFd, poll};
 pub use protect::CachedProtect;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use socket::{
-    AcceptError, bdp_cap_bytes, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
+    AcceptError, decode_tcp_info, get_ipv6_v6only, get_tcp_congestion, get_tcp_info,
     get_tcp_keepalive, get_tcp_keepcnt, get_tcp_max_pacing_rate, get_tcp_maxseg,
     get_tcp_notsent_lowat, get_tcp_user_timeout, get_udp_recv_buffer, get_udp_send_buffer,
     set_reuse_addr, set_socket_recv_buffer, set_socket_send_buffer, set_tcp_congestion,

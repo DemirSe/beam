@@ -1,68 +1,21 @@
-//! Adaptive shared outer-socket buffer budget for Beam v2 client connections.
+//! Fixed shared outer-socket buffer budget for Beam v2 client connections.
 //!
 //! A phone uplink is commonly 10-25 Mbit/s with a 30-80 ms RTT. A fixed
 //! per-socket `SO_SNDBUF` either throttles a single flow or lets several
-//! concurrent flows queue several megabytes. This module splits one byte
-//! budget across the active heavy (`Bulk`/`Direct`) sockets and rebalances
-//! when a socket opens or closes. The kernel doubles `SO_SNDBUF`/`SO_RCVBUF`
-//! requests, so the stored budget is the effective kernel buffer size. Low-RTT
-//! sockets (loopback/LAN) keep a per-socket receive floor so disabling receive
-//! autotuning does not cap their throughput.
+//! concurrent flows queue several megabytes. This module splits one fixed
+//! byte budget across the active heavy (`Bulk`/`Direct`) sockets and
+//! rebalances when a socket opens or closes. The kernel doubles
+//! `SO_SNDBUF`/`SO_RCVBUF` requests, so the stored budget is the effective
+//! kernel buffer size. Low-RTT sockets (loopback/LAN) keep a per-socket
+//! receive floor so disabling receive autotuning does not cap their
+//! throughput.
 //!
-//! Each registered socket also keeps an adaptive upper cap of 1.25 times the
-//! live BDP. The sample uses `TCP_INFO` (`min_rtt`, `rtt`, `delivery_rate`,
-//! `bytes_acked`) and one byte-delta/instant pair per socket. The caps and
-//! `TCP_NOTSENT_LOWAT` change only when the new value differs from the last
-//! applied value by more than 17%. Sampling runs synchronously from data-path
-//! progress in the mux and Direct stream tasks; there are no timers or
-//! background tasks. With no data progress there are no samples or wakeups.
+//! `TCP_INFO` is read once at registration to detect low-RTT sockets. Lane
+//! caps and `TCP_NOTSENT_LOWAT` stay fixed for the socket lifetime; data-path
+//! progress never changes them.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use super::frame::ChannelKind;
-use std::time::{Duration, Instant};
-
-/// Bytes of data-path progress between synchronous socket-budget refreshes.
-pub(crate) const REFRESH_BYTES_THRESHOLD: usize = 256 * 1024;
-
-/// Per-direction byte-progress window. The elapsed time starts at the first
-/// byte of the window, so an idle gap before the transfer does not dilute the
-/// observed throughput.
-#[derive(Debug, Default)]
-pub(crate) struct ProgressWindow {
-    bytes: usize,
-    started: Option<Instant>,
-}
-
-impl ProgressWindow {
-    pub(crate) const fn new() -> Self {
-        Self {
-            bytes: 0,
-            started: None,
-        }
-    }
-
-    pub(crate) fn record(&mut self, progressed: usize) -> Option<(usize, Duration)> {
-        if progressed == 0 {
-            return None;
-        }
-        self.record_at(progressed, Instant::now())
-    }
-
-    fn record_at(&mut self, progressed: usize, now: Instant) -> Option<(usize, Duration)> {
-        if progressed == 0 {
-            return None;
-        }
-        let started = *self.started.get_or_insert(now);
-        let total = self.bytes.saturating_add(progressed);
-        if total < REFRESH_BYTES_THRESHOLD {
-            self.bytes = total;
-            return None;
-        }
-        self.bytes = 0;
-        self.started = None;
-        Some((total, now.saturating_duration_since(started)))
-    }
-}
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::collections::HashMap;
@@ -94,18 +47,12 @@ pub(crate) const CONTROL_RECV_BUFFER: usize = 1536 * 1024;
 /// Effective Control send-buffer upper cap (kernel doubles the request).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const CONTROL_SEND_BUFFER: usize = 128 * 1024;
-/// Lane `TCP_NOTSENT_LOWAT` bounds in bytes.
+/// Fixed `TCP_NOTSENT_LOWAT` for Control sockets.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const CONTROL_LOWAT_MIN: u32 = 16 * 1024;
+const CONTROL_LOWAT: u32 = 32 * 1024;
+/// Fixed `TCP_NOTSENT_LOWAT` for every heavy (`Bulk`/`Direct`) socket.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const CONTROL_LOWAT_MAX: u32 = 32 * 1024;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const HEAVY_LOWAT_MIN: u32 = 32 * 1024;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const HEAVY_LOWAT_MAX: u32 = 64 * 1024;
-/// Apply a socket option only when it changes by more than this percent.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const HYSTERESIS_PERCENT: u64 = 17;
+const HEAVY_LOWAT: u32 = 256 * 1024;
 
 /// Shared receive and send budgets across heavy v2 client sockets.
 pub(crate) struct SocketBudget {
@@ -118,14 +65,9 @@ struct BudgetedSocket {
     fd: OwnedFd,
     lane: ChannelKind,
     low_rtt: bool,
-    last_bytes_acked: u64,
-    last_rx_target: u64,
-    last_tx_target: u64,
     last_applied_recv: usize,
     last_applied_send: usize,
     last_applied_lowat: u32,
-    #[cfg(test)]
-    refresh_count: usize,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -189,11 +131,11 @@ impl SocketBudget {
                 return None;
             }
         };
-        let (low_rtt, last_bytes_acked) = match beam_sys::get_tcp_info(fd) {
-            Ok(info) => (is_low_rtt(info.rtt_us, info.min_rtt_us), info.bytes_acked),
+        let low_rtt = match beam_sys::get_tcp_info(fd) {
+            Ok(info) => is_low_rtt(info.rtt_us, info.min_rtt_us),
             Err(error) => {
                 log_tcp_info_once(&error);
-                (false, 0)
+                false
             }
         };
         let mut state = self
@@ -211,14 +153,9 @@ impl SocketBudget {
                 fd: held,
                 lane,
                 low_rtt,
-                last_bytes_acked,
-                last_rx_target: 0,
-                last_tx_target: 0,
                 last_applied_recv: 0,
                 last_applied_send: 0,
                 last_applied_lowat: 0,
-                #[cfg(test)]
-                refresh_count: 0,
             },
         );
         rebalance(&mut state);
@@ -229,19 +166,20 @@ impl SocketBudget {
     }
 }
 
-/// Upper and lower `TCP_NOTSENT_LOWAT` bounds for a lane.
+/// Fixed `TCP_NOTSENT_LOWAT` bounds for a lane.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn lane_lowat_range(lane: ChannelKind) -> (u32, u32) {
-    match lane {
-        ChannelKind::Control => (CONTROL_LOWAT_MIN, CONTROL_LOWAT_MAX),
-        ChannelKind::Bulk | ChannelKind::Direct => (HEAVY_LOWAT_MIN, HEAVY_LOWAT_MAX),
-    }
+    let lowat = match lane {
+        ChannelKind::Control => CONTROL_LOWAT,
+        ChannelKind::Bulk | ChannelKind::Direct => HEAVY_LOWAT,
+    };
+    (lowat, lowat)
 }
 
-/// Initial post-connect `TCP_NOTSENT_LOWAT` for a lane.
+/// Fixed post-connect `TCP_NOTSENT_LOWAT` for a lane.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn initial_lowat(lane: ChannelKind) -> u32 {
-    lane_lowat_range(lane).1
+    lane_lowat_range(lane).0
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -256,14 +194,14 @@ static TCP_INFO_WARNED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn log_tcp_info_once(error: &std::io::Error) {
     if !TCP_INFO_WARNED.swap(true, Ordering::Relaxed) {
-        tracing::debug!(%error, "failed to read TCP_INFO for adaptive v2 socket budget");
+        tracing::debug!(%error, "failed to read TCP_INFO for v2 socket registration");
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn log_lowat_option_error(error: &std::io::Error) {
     if !LOWAT_OPTION_WARNED.swap(true, Ordering::Relaxed) {
-        tracing::debug!(%error, "failed to apply adaptive v2 TCP_NOTSENT_LOWAT");
+        tracing::debug!(%error, "failed to apply v2 TCP_NOTSENT_LOWAT");
     }
 }
 
@@ -271,62 +209,6 @@ pub(crate) fn log_lowat_option_error(error: &std::io::Error) {
 fn is_low_rtt(rtt_us: u32, min_rtt_us: u32) -> bool {
     let rtt = if min_rtt_us > 0 { min_rtt_us } else { rtt_us };
     rtt > 0 && rtt <= LOW_RTT_THRESHOLD_US
-}
-
-/// Returns true when `next` differs from `previous` by more than 17%.
-/// A zero previous value is the first application and always applies.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn exceeds_hysteresis(previous: u64, next: u64) -> bool {
-    if previous == 0 {
-        return true;
-    }
-    let difference = previous.abs_diff(next);
-    u128::from(difference) * 100 > u128::from(previous) * u128::from(HYSTERESIS_PERCENT)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn bytes_per_second(bytes: u64, elapsed: Duration) -> u64 {
-    let elapsed_us = elapsed.as_micros();
-    if elapsed_us == 0 || bytes == 0 {
-        return 0;
-    }
-    u128::from(bytes)
-        .saturating_mul(1_000_000)
-        .checked_div(elapsed_us)
-        .map_or(0, |rate| u64::try_from(rate).unwrap_or(u64::MAX))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn rx_target(info: &beam_sys::TcpInfoSnapshot, observed_rx_bytes: u64, elapsed: Duration) -> u64 {
-    if observed_rx_bytes == 0 {
-        return 0;
-    }
-    let rate = bytes_per_second(observed_rx_bytes, elapsed);
-    if rate == 0 {
-        0
-    } else {
-        beam_sys::bdp_cap_bytes(info.min_rtt_us, info.rtt_us, rate)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn tx_target(
-    info: &beam_sys::TcpInfoSnapshot,
-    previous_acked: u64,
-    observed_tx_bytes: u64,
-    elapsed: Duration,
-) -> u64 {
-    if observed_tx_bytes == 0 {
-        return 0;
-    }
-    let acked = bytes_per_second(info.bytes_acked.saturating_sub(previous_acked), elapsed);
-    let observed = bytes_per_second(observed_tx_bytes, elapsed);
-    let rate = info.delivery_rate.max(acked).max(observed);
-    if rate == 0 {
-        0
-    } else {
-        beam_sys::bdp_cap_bytes(info.min_rtt_us, info.rtt_us, rate)
-    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -344,51 +226,17 @@ fn lane_caps(
             let count = heavy_count.max(1);
             let share_recv = recv_budget / count;
             let share_send = send_budget / count;
-            let recv_max = if low_rtt {
-                share_recv.max(low_rtt_recv_floor)
+            let recv_floor = if low_rtt {
+                low_rtt_recv_floor.max(MIN_EFFECTIVE_BUFFER)
             } else {
-                share_recv
+                MIN_EFFECTIVE_BUFFER
             };
-            (recv_max, share_send)
+            (
+                share_recv.max(recv_floor),
+                share_send.max(MIN_EFFECTIVE_BUFFER),
+            )
         }
     }
-}
-
-/// Clamps the adaptive target to the hard minimum and lane cap. A zero target
-/// means no usable sample (missing TCP_INFO or zero throughput), so the lane
-/// cap is kept as the safe fallback.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn effective_cap(target: u64, lane_max: usize) -> usize {
-    let hard_max = lane_max.max(MIN_EFFECTIVE_BUFFER);
-    if target == 0 {
-        return hard_max;
-    }
-    let target = usize::try_from(target).unwrap_or(usize::MAX);
-    target.clamp(MIN_EFFECTIVE_BUFFER, hard_max)
-}
-
-/// Clamps the adaptive receive cap with a hard floor. Low-RTT heavy sockets
-/// keep at least the configured receive floor even when a live BDP sample is
-/// smaller; Control and non-low-RTT sockets use the minimum effective buffer.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn effective_recv_cap(target: u64, lane_max: usize, floor: usize) -> usize {
-    let hard_min = floor.max(MIN_EFFECTIVE_BUFFER);
-    let hard_max = lane_max.max(hard_min);
-    if target == 0 {
-        return hard_max;
-    }
-    let target = usize::try_from(target).unwrap_or(usize::MAX);
-    target.clamp(hard_min, hard_max)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn adaptive_lowat(target: u64, lane: ChannelKind) -> u32 {
-    let (min, max) = lane_lowat_range(lane);
-    if target == 0 {
-        return max;
-    }
-    let target = u32::try_from(target).unwrap_or(u32::MAX);
-    target.clamp(min, max)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -399,7 +247,7 @@ fn apply_socket_caps(
     send_budget: usize,
     low_rtt_recv_floor: usize,
 ) {
-    let (recv_max, send_max) = lane_caps(
+    let (recv_cap, send_cap) = lane_caps(
         socket.lane,
         socket.low_rtt,
         heavy_count,
@@ -407,38 +255,32 @@ fn apply_socket_caps(
         send_budget,
         low_rtt_recv_floor,
     );
-    let recv_floor = match socket.lane {
-        ChannelKind::Bulk | ChannelKind::Direct if socket.low_rtt => low_rtt_recv_floor,
-        _ => MIN_EFFECTIVE_BUFFER,
-    };
-    let recv_cap = effective_recv_cap(socket.last_rx_target, recv_max, recv_floor);
-    let send_cap = effective_cap(socket.last_tx_target, send_max);
-    let lowat_cap = adaptive_lowat(socket.last_tx_target, socket.lane);
+    let lowat_cap = initial_lowat(socket.lane);
     let raw = socket.fd.as_raw_fd();
 
-    if exceeds_hysteresis(socket.last_applied_recv as u64, recv_cap as u64) {
+    if socket.last_applied_recv != recv_cap {
         let request = request_for(recv_cap, MIN_EFFECTIVE_BUFFER);
         match beam_sys::set_socket_recv_buffer(raw, request) {
             Ok(()) => socket.last_applied_recv = recv_cap,
             Err(error) => {
                 if !RECV_OPTION_WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(%error, "failed to apply adaptive v2 SO_RCVBUF cap");
+                    tracing::debug!(%error, "failed to apply v2 SO_RCVBUF cap");
                 }
             }
         }
     }
-    if exceeds_hysteresis(socket.last_applied_send as u64, send_cap as u64) {
+    if socket.last_applied_send != send_cap {
         let request = request_for(send_cap, MIN_EFFECTIVE_BUFFER);
         match beam_sys::set_socket_send_buffer(raw, request) {
             Ok(()) => socket.last_applied_send = send_cap,
             Err(error) => {
                 if !SEND_OPTION_WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::debug!(%error, "failed to apply adaptive v2 SO_SNDBUF cap");
+                    tracing::debug!(%error, "failed to apply v2 SO_SNDBUF cap");
                 }
             }
         }
     }
-    if exceeds_hysteresis(u64::from(socket.last_applied_lowat), u64::from(lowat_cap)) {
+    if socket.last_applied_lowat != lowat_cap {
         match beam_sys::set_tcp_notsent_lowat(raw, lowat_cap) {
             Ok(()) => socket.last_applied_lowat = lowat_cap,
             Err(error) => log_lowat_option_error(&error),
@@ -494,91 +336,17 @@ fn apply_fallback_lane_caps(fd: RawFd, lane: ChannelKind) {
     {
         tracing::debug!(%error, "failed to apply fallback v2 SO_SNDBUF cap");
     }
-    if let Err(error) = beam_sys::set_tcp_notsent_lowat(fd, adaptive_lowat(0, lane)) {
+    if let Err(error) = beam_sys::set_tcp_notsent_lowat(fd, initial_lowat(lane)) {
         log_lowat_option_error(&error);
     }
 }
 
-/// Rebalances the budget when the owning connection closes and provides
-/// synchronous refresh on data-path progress.
+/// Rebalances the budget when the owning connection closes.
 pub(crate) struct SocketBudgetGuard {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     budget: Arc<SocketBudget>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     id: u64,
-}
-
-impl SocketBudgetGuard {
-    /// Samples `TCP_INFO` and updates the adaptive caps for this socket.
-    /// Callers invoke this only after [`REFRESH_BYTES_THRESHOLD`] bytes of
-    /// data-path progress, passing each direction's observed byte count and
-    /// transfer elapsed time (anchored at the first byte of the window). On
-    /// other targets this is a no-op.
-    pub(crate) fn refresh(
-        &self,
-        rx_bytes: u64,
-        rx_elapsed: Duration,
-        tx_bytes: u64,
-        tx_elapsed: Duration,
-    ) {
-        let _ = (rx_bytes, rx_elapsed, tx_bytes, tx_elapsed);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let mut state = self
-                .budget
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let heavy_count = state.heavy_count;
-            let recv_budget = state.recv_budget;
-            let send_budget = state.send_budget;
-            let low_rtt_recv_floor = state.low_rtt_recv_floor;
-            let Some(socket) = state.sockets.get_mut(&self.id) else {
-                return;
-            };
-            let raw = socket.fd.as_raw_fd();
-            match beam_sys::get_tcp_info(raw) {
-                Ok(info) => {
-                    if rx_bytes > 0 {
-                        socket.last_rx_target = rx_target(&info, rx_bytes, rx_elapsed);
-                    }
-                    if tx_bytes > 0 {
-                        socket.last_tx_target =
-                            tx_target(&info, socket.last_bytes_acked, tx_bytes, tx_elapsed);
-                    }
-                    socket.last_bytes_acked = info.bytes_acked;
-                    socket.low_rtt = is_low_rtt(info.rtt_us, info.min_rtt_us);
-                }
-                Err(error) => {
-                    log_tcp_info_once(&error);
-                    socket.last_rx_target = 0;
-                    socket.last_tx_target = 0;
-                }
-            }
-            #[cfg(test)]
-            {
-                socket.refresh_count += 1;
-            }
-            apply_socket_caps(
-                socket,
-                heavy_count,
-                recv_budget,
-                send_budget,
-                low_rtt_recv_floor,
-            );
-        }
-    }
-
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-    pub(crate) fn refresh_count(&self) -> usize {
-        self.budget
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .sockets
-            .get(&self.id)
-            .map_or(0, |socket| socket.refresh_count)
-    }
 }
 
 impl Drop for SocketBudgetGuard {
@@ -606,17 +374,13 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use beam_sys::{
-        TcpInfoSnapshot, get_tcp_notsent_lowat, get_udp_recv_buffer, get_udp_send_buffer,
-    };
+    use beam_sys::{get_tcp_notsent_lowat, get_udp_recv_buffer, get_udp_send_buffer};
 
     use super::{
-        CONTROL_RECV_BUFFER, CONTROL_SEND_BUFFER, ChannelKind, MIN_EFFECTIVE_BUFFER,
-        ProgressWindow, REFRESH_BYTES_THRESHOLD, SocketBudget, adaptive_lowat, effective_cap,
-        effective_recv_cap, exceeds_hysteresis, initial_lowat, lane_caps, lane_lowat_range,
-        rebalance, request_for, rx_target, tx_target,
+        CONTROL_LOWAT, CONTROL_RECV_BUFFER, CONTROL_SEND_BUFFER, ChannelKind, DEFAULT_RECV_BUDGET,
+        DEFAULT_SEND_BUDGET, HEAVY_LOWAT, MIN_EFFECTIVE_BUFFER, SocketBudget, initial_lowat,
+        lane_caps, lane_lowat_range, request_for,
     };
 
     fn loopback_pair() -> (TcpStream, TcpStream) {
@@ -662,15 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_cap_clamps_to_hard_min_and_lane_max() {
-        assert_eq!(effective_cap(1, 64 * 1024), MIN_EFFECTIVE_BUFFER);
-        assert_eq!(effective_cap(u64::MAX, 64 * 1024), 64 * 1024);
-        assert_eq!(effective_cap(0, 4 * 1024), MIN_EFFECTIVE_BUFFER);
-        assert_eq!(effective_cap(0, 64 * 1024), 64 * 1024);
-        assert_eq!(effective_cap(32 * 1024, 64 * 1024), 32 * 1024);
-    }
-
-    #[test]
     fn lane_caps_keep_control_independent_and_split_heavy_budget() {
         let (recv, send) = lane_caps(
             ChannelKind::Control,
@@ -701,141 +456,37 @@ mod tests {
             64 * 1024,
         );
         assert_eq!((recv, send), (64 * 1024, 16 * 1024));
-    }
 
-    #[test]
-    fn hysteresis_applies_first_value_and_ignores_changes_up_to_17_percent() {
-        assert!(exceeds_hysteresis(0, 1000));
-        assert!(!exceeds_hysteresis(1000, 1169));
-        assert!(!exceeds_hysteresis(1000, 1170));
-        assert!(exceeds_hysteresis(1000, 1171));
-        assert!(!exceeds_hysteresis(1000, 830));
-        assert!(exceeds_hysteresis(1000, 829));
-    }
-
-    #[test]
-    fn throughput_targets_are_direction_separate_with_fallbacks() {
-        let info = TcpInfoSnapshot {
-            delivery_rate: 1_000_000,
-            bytes_acked: 5_000_000,
-            min_rtt_us: 80_000,
-            rtt_us: 100_000,
-            ..TcpInfoSnapshot::default()
-        };
-        let one_s = Duration::from_secs(1);
-        let zero = Duration::ZERO;
-        assert_eq!(rx_target(&info, 0, one_s), 0);
-        assert_eq!(tx_target(&info, 4_000_000, 0, one_s), 0);
-        assert_eq!(tx_target(&info, 4_000_000, 0, zero), 0);
-        assert_eq!(tx_target(&info, 4_000_000, 1, one_s), 100_000);
-        assert_eq!(tx_target(&info, 4_000_000, 2_000_000, one_s), 200_000);
-
-        let rx_only = TcpInfoSnapshot {
-            rtt_us: 20_000,
-            delivery_rate: 9_000_000,
-            ..TcpInfoSnapshot::default()
-        };
-        assert_eq!(rx_target(&rx_only, 400_000, one_s), 10_000);
-        assert_eq!(rx_target(&rx_only, 400_000, Duration::from_secs(40)), 250);
-        assert_eq!(rx_target(&TcpInfoSnapshot::default(), 400_000, one_s), 0);
-
-        let observed_only = TcpInfoSnapshot {
-            delivery_rate: 0,
-            bytes_acked: 500_000,
-            min_rtt_us: 0,
-            rtt_us: 20_000,
-            ..TcpInfoSnapshot::default()
-        };
-        assert_eq!(tx_target(&observed_only, 0, 1, one_s), 12_500);
-
-        // The observed TX byte term alone must size the send target when
-        // delivery_rate and bytes_acked delta are both zero.
-        let observed_tx_only = TcpInfoSnapshot {
-            delivery_rate: 0,
-            bytes_acked: 0,
-            min_rtt_us: 80_000,
-            ..TcpInfoSnapshot::default()
-        };
-        assert_eq!(tx_target(&observed_tx_only, 0, 2_000_000, one_s), 200_000);
-
-        let huge = TcpInfoSnapshot {
-            delivery_rate: u64::MAX,
-            bytes_acked: u64::MAX,
-            min_rtt_us: u32::MAX,
-            rtt_us: 0,
-            ..TcpInfoSnapshot::default()
-        };
-        assert_eq!(
-            tx_target(&huge, 0, 1, one_s),
-            u64::MAX,
-            "overflow must saturate without a panic"
+        let (recv, send) = lane_caps(
+            ChannelKind::Bulk,
+            false,
+            usize::MAX,
+            DEFAULT_RECV_BUDGET,
+            DEFAULT_SEND_BUDGET,
+            1024 * 1024,
         );
-        assert_eq!(tx_target(&TcpInfoSnapshot::default(), 0, 1, one_s), 0);
+        assert_eq!((recv, send), (MIN_EFFECTIVE_BUFFER, MIN_EFFECTIVE_BUFFER));
     }
 
     #[test]
-    fn lowat_ranges_clamp_adaptive_targets() {
+    fn lane_lowat_is_fixed_per_lane() {
+        assert_eq!(CONTROL_LOWAT, 32 * 1024);
+        assert_eq!(HEAVY_LOWAT, 256 * 1024);
         assert_eq!(
             lane_lowat_range(ChannelKind::Control),
-            (16 * 1024, 32 * 1024)
+            (CONTROL_LOWAT, CONTROL_LOWAT)
         );
-        assert_eq!(lane_lowat_range(ChannelKind::Bulk), (32 * 1024, 64 * 1024));
+        assert_eq!(
+            lane_lowat_range(ChannelKind::Bulk),
+            (HEAVY_LOWAT, HEAVY_LOWAT)
+        );
         assert_eq!(
             lane_lowat_range(ChannelKind::Direct),
-            (32 * 1024, 64 * 1024)
+            (HEAVY_LOWAT, HEAVY_LOWAT)
         );
-        for lane in [ChannelKind::Control, ChannelKind::Bulk, ChannelKind::Direct] {
-            let (min, max) = lane_lowat_range(lane);
-            assert!((min..=max).contains(&initial_lowat(lane)));
-            assert_eq!(adaptive_lowat(0, lane), max);
-            assert_eq!(adaptive_lowat(1, lane), min);
-            assert_eq!(adaptive_lowat(u64::MAX, lane), max);
-            assert!(adaptive_lowat(48 * 1024, lane) >= min);
-        }
-    }
-
-    #[test]
-    fn progress_window_triggers_at_threshold_and_excludes_idle_gap() {
-        let mut window = ProgressWindow::new();
-        assert_eq!(window.record(0), None);
-        let base = std::time::Instant::now();
-        assert_eq!(window.record_at(REFRESH_BYTES_THRESHOLD - 1, base), None);
-        assert_eq!(
-            window.record_at(1, base + Duration::from_secs(20)),
-            Some((REFRESH_BYTES_THRESHOLD, Duration::from_secs(20)))
-        );
-        let start = base + Duration::from_secs(100);
-        assert_eq!(window.record_at(REFRESH_BYTES_THRESHOLD / 2, start), None);
-        assert_eq!(
-            window.record_at(
-                REFRESH_BYTES_THRESHOLD / 2,
-                start + Duration::from_millis(100)
-            ),
-            Some((REFRESH_BYTES_THRESHOLD, Duration::from_millis(100)))
-        );
-        let mut single = ProgressWindow::new();
-        assert_eq!(
-            single.record_at(usize::MAX, base),
-            Some((usize::MAX, Duration::ZERO))
-        );
-    }
-
-    #[test]
-    fn low_rtt_receive_floor_is_a_hard_floor() {
-        assert_eq!(
-            effective_recv_cap(1, 12 * 1024 * 1024, 1024 * 1024),
-            1024 * 1024
-        );
-        assert_eq!(effective_recv_cap(0, 64 * 1024, 64 * 1024), 64 * 1024);
-        assert_eq!(
-            effective_recv_cap(4 * 1024 * 1024, 12 * 1024 * 1024, 1024 * 1024),
-            4 * 1024 * 1024
-        );
-        assert_eq!(
-            effective_recv_cap(1, 64 * 1024, MIN_EFFECTIVE_BUFFER),
-            MIN_EFFECTIVE_BUFFER
-        );
-        assert_eq!(effective_recv_cap(1, 32 * 1024, 64 * 1024), 64 * 1024);
+        assert_eq!(initial_lowat(ChannelKind::Control), 32 * 1024);
+        assert_eq!(initial_lowat(ChannelKind::Bulk), 256 * 1024);
+        assert_eq!(initial_lowat(ChannelKind::Direct), 256 * 1024);
     }
 
     #[test]
@@ -924,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn control_registration_applies_lowat_and_stays_out_of_heavy_pool() {
+    fn control_registration_applies_fixed_caps_and_stays_out_of_heavy_pool() {
         let budget = Arc::new(SocketBudget::with_budgets(64 * 1024, 32 * 1024));
         let (heavy, _hp) = loopback_pair();
         let (control, _cp) = loopback_pair();
@@ -932,6 +583,9 @@ mod tests {
             .register(heavy.as_raw_fd(), ChannelKind::Bulk)
             .expect("register heavy");
         let heavy_recv = get_udp_recv_buffer(heavy.as_raw_fd()).expect("read heavy recv");
+        let heavy_send = get_udp_send_buffer(heavy.as_raw_fd()).expect("read heavy send");
+        let heavy_lowat = get_tcp_notsent_lowat(heavy.as_raw_fd()).expect("read heavy lowat");
+        assert_eq!(heavy_lowat, initial_lowat(ChannelKind::Bulk));
         assert_eq!(
             budget
                 .state
@@ -957,14 +611,29 @@ mod tests {
             heavy_recv,
             "Control registration must not split the heavy pool"
         );
-        let (min, max) = lane_lowat_range(ChannelKind::Control);
-        let lowat = get_tcp_notsent_lowat(control.as_raw_fd()).expect("read control lowat");
-        assert!(
-            (min..=max).contains(&lowat),
-            "Control lowat out of range: {lowat}"
+        assert_eq!(
+            get_udp_send_buffer(heavy.as_raw_fd()).expect("read heavy send"),
+            heavy_send,
+            "Control registration must not split the heavy pool"
         );
+        assert_eq!(
+            get_tcp_notsent_lowat(heavy.as_raw_fd()).expect("read heavy lowat"),
+            heavy_lowat
+        );
+        let lowat = get_tcp_notsent_lowat(control.as_raw_fd()).expect("read control lowat");
+        assert_eq!(lowat, initial_lowat(ChannelKind::Control));
         let recv = get_udp_recv_buffer(control.as_raw_fd()).expect("read control recv");
-        assert!(recv >= MIN_EFFECTIVE_BUFFER);
+        let send = get_udp_send_buffer(control.as_raw_fd()).expect("read control send");
+        let expected_recv = CONTROL_RECV_BUFFER.min(read_sysctl("rmem_max") * 2);
+        let expected_send = CONTROL_SEND_BUFFER.min(read_sysctl("wmem_max") * 2);
+        assert!(
+            recv.abs_diff(expected_recv) <= 8192,
+            "Control recv mismatch: {recv} vs {expected_recv}"
+        );
+        assert!(
+            send.abs_diff(expected_send) <= 8192,
+            "Control send mismatch: {send} vs {expected_send}"
+        );
         drop(control_guard);
         assert_eq!(
             get_udp_recv_buffer(heavy.as_raw_fd()).expect("read heavy recv"),
@@ -974,133 +643,18 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_registration_applies_lane_lowat_ranges() {
-        let budget = Arc::new(SocketBudget::new());
+    fn registration_applies_fixed_lane_lowat() {
+        let budget = Arc::new(SocketBudget::with_budgets(64 * 1024, 32 * 1024));
         for (lane, expected) in [
-            (ChannelKind::Control, (16 * 1024, 32 * 1024)),
-            (ChannelKind::Bulk, (32 * 1024, 64 * 1024)),
-            (ChannelKind::Direct, (32 * 1024, 64 * 1024)),
+            (ChannelKind::Control, CONTROL_LOWAT),
+            (ChannelKind::Bulk, HEAVY_LOWAT),
+            (ChannelKind::Direct, HEAVY_LOWAT),
         ] {
             let (socket, _peer) = loopback_pair();
             let guard = budget.register(socket.as_raw_fd(), lane).expect("register");
             let lowat = get_tcp_notsent_lowat(socket.as_raw_fd()).expect("read lowat");
-            assert!(
-                (expected.0..=expected.1).contains(&lowat),
-                "{lane:?} lowat out of range: {lowat}"
-            );
+            assert_eq!(lowat, expected, "{lane:?} lowat mismatch");
             drop(guard);
-        }
-    }
-
-    #[test]
-    fn hysteresis_skips_small_cap_change_and_applies_large_change() {
-        // Keep both steps below the default Linux rmem_max clamp (212,992 B)
-        // so the assertion is independent of host sysctl settings.
-        let budget = Arc::new(SocketBudget::with_budgets(32 * 1024, 32 * 1024));
-        let (socket, _peer) = loopback_pair();
-        let guard = budget
-            .register(socket.as_raw_fd(), ChannelKind::Bulk)
-            .expect("register");
-        let initial_recv = get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv");
-        assert!(
-            initial_recv.abs_diff(32 * 1024) <= 4096,
-            "initial recv cap mismatch: {initial_recv}"
-        );
-
-        {
-            let mut state = budget
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .sockets
-                .get_mut(&guard.id)
-                .expect("socket")
-                .last_rx_target = 29_000;
-            rebalance(&mut state);
-        }
-        assert_eq!(
-            get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv"),
-            initial_recv,
-            "an 11.5 percent change must stay below the hysteresis threshold"
-        );
-
-        {
-            let mut state = budget
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .sockets
-                .get_mut(&guard.id)
-                .expect("socket")
-                .last_rx_target = 26_000;
-            rebalance(&mut state);
-        }
-        let shrunk = get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv");
-        assert!(
-            shrunk.abs_diff(26_000) <= 4096,
-            "a 20.6 percent change must apply: {shrunk}"
-        );
-        drop(guard);
-    }
-
-    #[test]
-    fn refresh_applies_rx_and_tx_targets_independently_and_drops_state() {
-        let one_s = Duration::from_secs(1);
-        for rx_only in [true, false] {
-            let budget = Arc::new(SocketBudget::with_budgets(64 * 1024, 64 * 1024));
-            let (socket, _peer) = loopback_pair_with_rtt();
-            let guard = budget
-                .register(socket.as_raw_fd(), ChannelKind::Bulk)
-                .expect("register");
-            let initial_recv = get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv");
-            let initial_send = get_udp_send_buffer(socket.as_raw_fd()).expect("read send");
-            let before_lowat = get_tcp_notsent_lowat(socket.as_raw_fd()).expect("read lowat");
-            assert_eq!(before_lowat, initial_lowat(ChannelKind::Bulk));
-
-            if rx_only {
-                guard.refresh(REFRESH_BYTES_THRESHOLD as u64, one_s, 0, Duration::ZERO);
-            } else {
-                guard.refresh(0, Duration::ZERO, REFRESH_BYTES_THRESHOLD as u64, one_s);
-            }
-            assert_eq!(guard.refresh_count(), 1);
-            let info = beam_sys::get_tcp_info(socket.as_raw_fd()).expect("read tcp_info");
-            let recv = get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv");
-            let send = get_udp_send_buffer(socket.as_raw_fd()).expect("read send");
-            let lowat = get_tcp_notsent_lowat(socket.as_raw_fd()).expect("read lowat");
-            if rx_only {
-                let target = rx_target(&info, REFRESH_BYTES_THRESHOLD as u64, one_s);
-                let expected_recv = effective_recv_cap(target, 64 * 1024, MIN_EFFECTIVE_BUFFER)
-                    .min(read_sysctl("rmem_max") * 2);
-                assert!(
-                    recv.abs_diff(expected_recv) <= 8192,
-                    "RX progress must size recv to {expected_recv}: {recv}"
-                );
-                assert_eq!(send, initial_send, "RX progress must not resize send cap");
-                assert_eq!(lowat, before_lowat, "RX progress must not change lowat");
-            } else {
-                let target = tx_target(&info, 0, REFRESH_BYTES_THRESHOLD as u64, one_s);
-                let expected_send =
-                    effective_cap(target, 64 * 1024).min(read_sysctl("wmem_max") * 2);
-                assert!(
-                    send.abs_diff(expected_send) <= 8192,
-                    "TX progress must size send to {expected_send}: {send}"
-                );
-                assert_eq!(recv, initial_recv, "TX progress must not resize recv cap");
-                assert_eq!(
-                    lowat,
-                    adaptive_lowat(target, ChannelKind::Bulk),
-                    "TX progress must size lowat from TX target"
-                );
-            }
-            drop(guard);
-            let state = budget
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert!(state.sockets.is_empty());
-            assert_eq!(state.heavy_count, 0);
         }
     }
 
@@ -1140,26 +694,40 @@ mod tests {
     }
 
     #[test]
-    fn fallback_lane_caps_apply_control_caps_without_tracking() {
-        let (socket, _peer) = loopback_pair();
-        super::apply_fallback_lane_caps(socket.as_raw_fd(), ChannelKind::Control);
-        let recv = get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv");
-        let send = get_udp_send_buffer(socket.as_raw_fd()).expect("read send");
-        let expected_recv = CONTROL_RECV_BUFFER.min(read_sysctl("rmem_max") * 2);
-        let expected_send = CONTROL_SEND_BUFFER.min(read_sysctl("wmem_max") * 2);
-        assert!(
-            recv.abs_diff(expected_recv) <= 8192,
-            "fallback Control recv mismatch: {recv} vs {expected_recv}"
-        );
-        assert!(
-            send.abs_diff(expected_send) <= 8192,
-            "fallback Control send mismatch: {send} vs {expected_send}"
-        );
-        let lowat = get_tcp_notsent_lowat(socket.as_raw_fd()).expect("read lowat");
-        let (min, max) = lane_lowat_range(ChannelKind::Control);
-        assert!(
-            (min..=max).contains(&lowat),
-            "fallback lowat out of range: {lowat}"
-        );
+    fn fallback_lane_caps_apply_fixed_caps_without_tracking() {
+        for (lane, expected_recv_cap, expected_send_cap) in [
+            (
+                ChannelKind::Control,
+                CONTROL_RECV_BUFFER,
+                CONTROL_SEND_BUFFER,
+            ),
+            (ChannelKind::Bulk, DEFAULT_RECV_BUDGET, DEFAULT_SEND_BUDGET),
+            (
+                ChannelKind::Direct,
+                DEFAULT_RECV_BUDGET,
+                DEFAULT_SEND_BUDGET,
+            ),
+        ] {
+            let (socket, _peer) = loopback_pair();
+            super::apply_fallback_lane_caps(socket.as_raw_fd(), lane);
+            let recv = get_udp_recv_buffer(socket.as_raw_fd()).expect("read recv");
+            let send = get_udp_send_buffer(socket.as_raw_fd()).expect("read send");
+            let expected_recv = expected_recv_cap.min(read_sysctl("rmem_max") * 2);
+            let expected_send = expected_send_cap.min(read_sysctl("wmem_max") * 2);
+            assert!(
+                recv.abs_diff(expected_recv) <= 8192,
+                "{lane:?} fallback recv mismatch: {recv} vs {expected_recv}"
+            );
+            assert!(
+                send.abs_diff(expected_send) <= 8192,
+                "{lane:?} fallback send mismatch: {send} vs {expected_send}"
+            );
+            let lowat = get_tcp_notsent_lowat(socket.as_raw_fd()).expect("read lowat");
+            assert_eq!(
+                lowat,
+                initial_lowat(lane),
+                "{lane:?} fallback lowat mismatch"
+            );
+        }
     }
 }
