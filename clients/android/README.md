@@ -99,7 +99,7 @@ persistent release keystore on the local machine (kept outside the repository).
 5. Accept the Android VPN dialog.
 
 The list shows only the profile name and `server:port`. The app does not show or
-log the UUID, the SNI or the private key.
+log the shared key, certificate pin, or link.
 
 ## Battery, Doze and Samsung One UI
 

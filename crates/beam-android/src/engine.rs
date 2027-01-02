@@ -588,7 +588,7 @@ impl AndroidEngine {
 
     /// Serializes one telemetry snapshot for the UI.
     ///
-    /// The payload holds counters only: no server address, UUID, key, or link.
+    /// The payload holds counters only: no server address, key, pin, or link.
     /// A value the engine cannot measure yet is JSON `null`, never a fake `0`.
     pub fn telemetry_json(&self) -> String {
         let drops = self.telemetry.drops.snapshot();

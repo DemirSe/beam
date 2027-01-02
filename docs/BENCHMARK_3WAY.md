@@ -26,7 +26,7 @@ The default is 3 rounds (6 runs). `--rounds` is bounded to `1..=10`.
   (`/sys/class/net/*/tun_flags`) before measuring. `BENCH_ALLOW_NO_TUN=1` is a
   development escape hatch and is recorded as unverified in the summary.
 - **No secrets.** The script never reads or prints config contents, credentials,
-  UUIDs, or keys. URLs in reports have userinfo, query, and path redacted.
+  shared keys, certificate pins, or links. URLs in reports have userinfo, query, and path redacted.
   Client stdout/stderr is discarded by default; `--client-logs` keeps it only
   under the private `--out` tree (`umask 077`). Do not commit `--out`.
 - **No GitHub Actions dispatch.** The harness never calls `gh workflow dispatch`.
@@ -120,7 +120,7 @@ summary.json   structured results: schema "beam-bench-2way/v1", config, arms,
 summary.md     Markdown tables: arms/binary sizes, aggregate metrics, per-run
                results, keepalive notes, caveats
 runs.tsv       raw per-run rows used to build summaries
-raw/round-<N>/<A|B|C>/  per-run raw files (client.log only with --client-logs)
+raw/round-<N>/<A|B>/  per-run raw files (client.log only with --client-logs)
 ```
 
 Failed or partial runs stay in `runs` and `summary`; they are never silently

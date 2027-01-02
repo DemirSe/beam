@@ -1,10 +1,10 @@
-name: 3-Way Benchmark Plan
+name: A/B Benchmark Plan
 
 on:
   workflow_dispatch:
     inputs:
       rounds:
-        description: "Number of A/B/C rounds (1..=10)"
+        description: "Number of A/B rounds (1..=10)"
         required: false
         default: "3"
         type: string
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   dry-run:
-    name: Validate 3-way benchmark harness (dry-run)
+    name: Validate A/B benchmark harness (dry-run)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

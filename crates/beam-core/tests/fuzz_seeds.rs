@@ -1,7 +1,8 @@
 //! Synthetic fuzz seed corpus checks.
 //!
-//! The seed files under `fuzz/seeds/` give each fuzz target a structurally
-//! valid starting input. The config seed is generated here from synthetic
+//! The checked-in seed under `fuzz/seeds/config/` gives the `config` fuzz
+//! target a structurally valid starting input; the other four targets run with
+//! the corpus cache only. The config seed is generated here from synthetic
 //! values, never real credentials or captured traffic.
 //!
 //! Set `BEAM_WRITE_FUZZ_SEEDS=1` to rewrite the files after an intended format

@@ -344,7 +344,7 @@ pub fn spawn_network_monitor(
                 };
                 // Authenticated dials are the only trustworthy liveness signal: a
                 // bare TCP connect can succeed while v2 dials fail (wrong
-                // key, expired short id, broken server), so a consecutive failure
+                // key, wrong certificate pin, broken server), so a consecutive failure
                 // streak overrides a successful probe instead of reporting green.
                 // The streak uses the shorter degraded window so one brief blip does
                 // not keep an idle client red for the whole activity window.

@@ -48,7 +48,7 @@ key = "{TEST_KEY}"
 """
 
 # Each pair lists accepted then rejected values with the rest of the template
-# configuration intact. The socket budget rejects a 4 MiB buffer at 256 sessions.
+# configuration intact.
 LIMITS = {
     "max_connections": ([1, 2], [0, 4294967295, 18446744073709551615]),
     "max_preauth_per_ip": ([1, 65536], [0, 65537, 4294967295]),

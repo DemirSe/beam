@@ -17,7 +17,7 @@ help:
 	  'make smoke       release build, config check, shell syntax' \
 	  'make acceptance  verify + smoke' \
 	  'make fuzz-smoke  short fuzz run with corpus cache' \
-	  'make stress      loopback pre-auth and cover stability probes' \
+	  'make stress      loopback v2 admission and stability probes' \
 	  'make bench-cache benchmark into ~/.cache/beam/bench-results' \
 	  'make prune       prune git refs/worktrees, merged branches, fuzz/h3 targets, __pycache__'
 

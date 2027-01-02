@@ -301,8 +301,8 @@ pub enum ConfigError {
 
 /// Builds a `Toml` error carrying the parser message and position only.
 /// The parser's `Display` quotes the offending source line and its `Debug`
-/// embeds the whole input, which can carry credentials (`user_id`,
-/// `public_key`); both are printed to stderr on the foreground/`--check`
+/// embeds the whole input, which can carry credentials (`v2_link` key and
+/// pin); both are printed to stderr on the foreground/`--check`
 /// paths, so neither may propagate. The message itself names fields and
 /// expectations (e.g. an unknown field), never source values.
 fn toml_parse_error(err: toml::de::Error, input: &str) -> ConfigError {

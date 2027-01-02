@@ -176,7 +176,7 @@ class LivenessCheckTest(unittest.TestCase):
         ):
             with self.subTest(exc=type(exc).__name__):
                 self.assertTrue(
-                    not self.module.is_cover_fault(exc),
+                    not self.module.is_expected_tls_close(exc),
                     f"{type(exc).__name__} would skip the restart",
                 )
 
@@ -280,7 +280,7 @@ class LivenessCheckTest(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 self.module.probe(*TARGET)
         # A timeout is a local fault, so the streak keeps counting.
-        self.assertFalse(self.module.is_cover_fault(TimeoutError()))
+        self.assertFalse(self.module.is_expected_tls_close(TimeoutError()))
         fake_ctx.wrap_socket.assert_not_called()
 
     def test_the_unit_allows_the_probe_and_a_hung_restart(self):

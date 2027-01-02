@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import tempfile
@@ -130,6 +131,19 @@ class GateTests(unittest.TestCase):
         }
         options.update(overrides)
         return gate.check(self.root, **options)
+
+    def test_stress_gate_count_matches_loopback_harness(self) -> None:
+        tree = ast.parse(
+            (ROOT / "tests" / "stress" / "loopback.py").read_text(encoding="utf-8")
+        )
+        calls = sum(
+            1
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "check"
+        )
+        self.assertEqual(calls, gate.STRESS_GATES)
 
     def test_complete_evidence_passes(self) -> None:
         self._good()

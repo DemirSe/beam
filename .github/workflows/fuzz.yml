@@ -32,7 +32,7 @@ jobs:
       - name: Build fuzz targets
         run: cargo fuzz build
       - name: Run config
-        run: cargo fuzz run config -- -max_total_time=60 -timeout=10
+        run: cargo fuzz run config fuzz/seeds/config -- -max_total_time=60 -timeout=10
       - name: Run tun_packet
         run: cargo fuzz run tun_packet -- -max_total_time=60 -timeout=10
       - name: Run v2_frame

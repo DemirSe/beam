@@ -111,7 +111,7 @@ def probe(host: str, port: int, sni: str) -> str:
             return tls.version() or "unknown"
 
 
-def is_cover_fault(exc: BaseException) -> bool:
+def is_expected_tls_close(exc: BaseException) -> bool:
     """True when beam accepted the probe and then closed it.
 
     A reset, a broken pipe, or a TLS error after the probe connected means the
@@ -181,7 +181,7 @@ def main() -> int:
     try:
         version = probe(*target)
     except Exception as exc:  # noqa: BLE001 - any failure means "no handshake"
-        if is_cover_fault(exc):
+        if is_expected_tls_close(exc):
             write_count(0)
             print(
                 f"liveness: SKIP TLS path failed ({type(exc).__name__}); "

@@ -544,11 +544,11 @@ keeps the `1.1.1.1` UDP/53 fallback.
   the UDP reply pool buffers, and idle pooled DNS sockets (in-flight DNS
   queries keep theirs). It also shrinks empty flow containers; non-empty
   containers keep capacity. On Linux with glibc, the client epoch trim then
-  calls `malloc_trim(0)` once. The server instead checks pre-auth,
-  authenticated, and UDP counts on its 60 s tick and trims only when all
-  three counts are zero. Each trim returns freed top-of-heap memory to the
-  OS. It sends no RST side effects. No periodic idle timer runs on the
-  client. This is a local memory change only; it makes no wire-behavior change.
+  calls `malloc_trim(0)` once. The server instead checks pre-auth and
+  authenticated connection counts on its 60 s tick and trims only when both
+  are zero. Each trim returns freed top-of-heap memory to the OS. It sends no
+  RST side effects. No periodic idle timer runs on the client. This is a local
+  memory change only; it makes no wire-behavior change.
 - Client upstream dials are capped at 16 concurrent handshakes at `<= 128`
   flows and 32 above 128 flows, also clamped to `max_tcp_connections` itself
   (minimum 1, so `max_tcp_connections = 0` still allows one dial; a smaller
@@ -597,37 +597,22 @@ keeps the `1.1.1.1` UDP/53 fallback.
 - Server splice pipes target `128 KiB` (`TARGET_SPLICE_PIPE_SIZE`), doubling
   default concurrent zero-copy capacity under `pipe-user-pages-soft` to ~240
   fully-spliced connections.
-- Upstream client TCP options are applied after `connect` succeeds and before
-  TLS data, and a failed option only logs at `debug` without aborting the
-  dial. `TCP_NODELAY`, keepalive defaults, and the pre-connect
-  `TCP_MAXSEG=1400` behavior are unchanged; `TCP_USER_TIMEOUT` comes from
-  `BeamClientConfig` (desktop/Windows configured default 30 s, Android
-  60 s); when keepalive is enabled the effective value is
-  `max(configured, idle + (count - 1) * interval)` (60 s at desktop
-  defaults, 30 s configured floor). Android disables keepalive. It sets
-  `TCP_NOTSENT_LOWAT` to 256 KiB at first. An adaptive tracker then moves
-  the value between 32 KiB and 256 KiB. Linux desktop sets 256 KiB at
-  first. It uses an adaptive `TCP_INFO` tracker. Windows leaves
-  `TCP_NOTSENT_LOWAT` unset. The client never sets `SO_SNDBUF`.
-  `SO_MAX_PACING_RATE` is off by default
-  (`upstream_tcp_max_pacing_rate_bps = None`); when configured, the
-  bits-per-second value is rounded down to whole bytes per second and applied
-  only on Linux/Android. On Linux/Android the first established candidate runs
-  a once-per-process `TCP_CONGESTION=bbr` probe: an already-`bbr` socket records
-  no change, otherwise it attempts to select `bbr` and confirms the readback.
-  The outcome is logged once at `info`; later sockets best-effort select `bbr`
-  only when the probe confirmed it. A failed probe (`ENOENT`/`EPERM` on a kernel
-  without BBR) leaves the existing algorithm in place and never fails the dial.
-  A `TCP_NOTSENT_LOWAT` set failure or readback mismatch logs at `debug` at most
-  once per process, so a kernel that denies or clamps the option does not log on
-  every dial.
-  When debug logging is enabled, `TCP_INFO` is sampled at most once per
-  process using the verified 232-byte Linux 6.1 / Android common 6.1 layout;
-  compile-time size/offset assertions guard the struct and the kernel's
-  `returned_len` is honored so older or shorter returns zero-fill missing
-  fields (`complete = returned_len >= 232`). The Windows helpers return
-  `Unsupported` without issuing WinSock calls. Only the client process's outer
-  TCP socket is tuned; the SNI and TLS behavior are unchanged.
+- Beam v2 upstream client TCP options are applied after `connect` succeeds and
+  a failed option only logs at `debug` without aborting the dial. Pre-connect
+  `TCP_MAXSEG=1400` applies on Android production and Linux test builds. After
+  connect the client sets `TCP_NODELAY`; Linux/Android also set `TCP_QUICKACK`
+  and `TCP_USER_TIMEOUT` from `V2ClientConfig` (30 s desktop default, 60 s on
+  Android). On Linux/Android the client sets `TCP_NOTSENT_LOWAT=256 KiB`; the
+  Windows client leaves it unset. Linux/Android `Control` requests effective
+  1.5 MiB receive and 128 KiB send buffers; `Bulk` and `Direct` share the
+  12 MiB receive / 1.5 MiB send `SocketBudget`. The client does not force
+  `TCP_CONGESTION`, keepalive, or `SO_MAX_PACING_RATE`. `TCP_INFO` uses the
+  verified 232-byte Linux 6.1 / Android common 6.1 layout; compile-time
+  size/offset assertions guard the struct and the kernel's `returned_len` is
+  honored so older or shorter returns zero-fill missing fields
+  (`complete = returned_len >= 232`). The Windows helpers return `Unsupported`
+  without issuing WinSock calls. Only the client process's outer TCP socket is
+  tuned; the SNI and TLS behavior are unchanged.
 - Destination dials share a process-wide 32-job DNS admission
   limit. Address literals are dialed without a lookup, so an exhausted
   resolver budget never delays an IP target. A blocking `getaddrinfo` job
@@ -702,10 +687,9 @@ keeps the `1.1.1.1` UDP/53 fallback.
   abort); the batch's own buffers and credit queue are reused across batches.
   The advertised receive window therefore cannot reopen merely because the
   relay task read the chunk. Pipelining is released at write acceptance rather
-  than waiting for remote TCP ACKs directly; once the upstream send buffer (or
-  Android's adaptive `TCP_NOTSENT_LOWAT` cap (32 KiB to 256 KiB)) fills,
-  write acceptance becomes ACK-coupled, so the window then reflects
-  upstream ACK progress indirectly.
+  than waiting for remote TCP ACKs directly; once the upstream send buffer
+  or the client's `TCP_NOTSENT_LOWAT` cap fills, write acceptance becomes
+  ACK-coupled, so the window then reflects upstream ACK progress indirectly.
   Intercepted DNS-over-TCP still reads through the pre-split
   `TunTcpStream::poll_read` compatibility path, which releases a chunk's credit
   as it is read rather than at upstream acceptance.

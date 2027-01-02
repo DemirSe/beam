@@ -84,7 +84,7 @@ MEMBERS = {
     "SHA256SUMS": 0o644,
 }
 
-STUB = """#!/bin/bash
+STUB = r"""#!/bin/bash
 case "$1" in
   --version) echo "beam {version} ({commit})" ;;
   --check)
@@ -98,6 +98,7 @@ case "$1" in
         shift
       fi
     done
+    [ "${{STUB_REJECT_CHECK:-0}}" = 1 ] && exit 1
     [ -n "$cfg" ] && [ -f "$cfg" ] || exit 1
     ! grep -q 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "$cfg" || exit 1
     grep -q '^\[\[v2.users\]\]$' "$cfg" || exit 1
@@ -355,6 +356,11 @@ class ReleaseArtifactTest(unittest.TestCase):
         self.assertEqual(reported["version"], VERSION)
         self.assertEqual(reported["commit"], COMMIT)
         self.assertEqual(reported["target"], TARGET)
+
+    def test_refuses_when_check_rejects_the_config_copy(self):
+        result = self.run_script(STUB_REJECT_CHECK="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("beam --check failed", result.stderr)
 
     def test_members_install_from_one_directory(self):
         result = self.run_script()
