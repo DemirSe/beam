@@ -36,12 +36,12 @@ use super::server::{
 };
 use super::socket_budget::{ProgressWindow, SocketBudgetGuard};
 
-/// Soft write-unit cap per direction of one kTLS direct stream.
+/// Soft write-unit cap for client kTLS TX and each server kTLS relay direction.
 ///
 /// rustls' AES-128-GCM `confidentiality_limit` is `1 << 24` records. Keeping
-/// Linux kTLS at 12,000,000 write units leaves over 4.7M units of headroom
-/// below that limit even when the final drain chunk overshoots by at most
-/// `ceil(pipe_size / 16 KiB)` units (at most 8 units for a 128 KiB pipe).
+/// Linux kTLS at 12,000,000 write units leaves over 4.6M units of headroom
+/// below that limit even when post-limit partial drains overshoot by at most
+/// `pipe_size` write units (131,072 for a 128 KiB pipe).
 /// Userspace Direct relies on rustls automatic TLS 1.3 `KeyUpdate` and has no
 /// byte, record, or lifetime cap.
 pub const DIRECT_KTLS_MAX_RECORDS: u64 = 12_000_000;

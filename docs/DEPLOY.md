@@ -264,8 +264,8 @@ must reach a private or loopback destination on a trusted network.
 ### Direct kTLS switch
 
 `[v2].ktls` defaults to `true`. On Linux the server upgrades eligible Direct
-connections to kTLS plus `splice(2)` and caps each direction at a soft 12,000,000 write-unit limit
-(~187.5 GiB; the final drain chunk may overshoot by at most 8 units); cap
+connections to kTLS plus `splice(2)` and caps each server kTLS splice direction at a soft 12,000,000 write-unit limit
+(~183.1 GiB / ~196.6 GB; post-limit partial drains may overshoot by at most 131,072 write units); cap
 hit marks the target `(IP:port)`
 temporarily huge and
 later Direct opens receive `DirectAck(Limit)`, so the client resumes over the

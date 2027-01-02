@@ -140,8 +140,9 @@ pub struct RelayConfig {
     ///
     /// Each successful sink `splice(2)` counts as `max(1, ceil(bytes / 16 KiB))`
     /// units. When the limit is reached the relay stops reading and drains what
-    /// it already buffered; the final drain chunk can overshoot by at most
-    /// `ceil(pipe_size / 16 KiB)` units. It returns `Ok` with
+    /// it already buffered; repeated partial drains can overshoot by at most
+    /// `pipe_size` write units (each byte may count as one unit in tiny
+    /// drains). It returns `Ok` with
     /// [`RelayStats::write_limit_reached`] set even if a later drain or
     /// shutdown wait errors, and does not half-close the destination, so the
     /// caller can mark the target and abort the stream with an error.
@@ -1570,14 +1571,20 @@ mod tests {
     #[tokio::test]
     async fn write_limit_still_reported_after_drain_shutdown_error() {
         let (mut client, relay_a, relay_b, target) = relay_pair();
+        // Shrink the sink's socket buffer so the first capped drain leaves
+        // buffered data in the pipe and later drains block until the shutdown
+        // timeout returns a real post-limit error.
+        beam_sys::set_socket_send_buffer(relay_b.as_raw_fd(), 4 * 1024).unwrap();
         let writer = thread::spawn(move || {
             let payload = vec![0x7c; 4 * 1024 * 1024];
             let _ = client.write_all(&payload);
         });
+        let start = Instant::now();
         let handle = spawn_relay(
             relay_a,
             relay_b,
             RelayConfig {
+                pipe_size: 64 * 1024,
                 max_writes: Some(1),
                 shutdown_timeout: Duration::from_millis(50),
                 ..config()
@@ -1586,9 +1593,13 @@ mod tests {
         );
         let stats = wait_handle(handle)
             .await
-            .expect("write-limit relay must still return stats after a later drain/shutdown error");
+            .expect("write-limit relay must return stats after a later drain/shutdown error");
+        assert!(
+            start.elapsed() >= Duration::from_millis(20),
+            "test must exercise the post-limit blocked-sink shutdown timeout"
+        );
         assert!(stats.write_limit_reached);
-        assert_eq!(stats.writes, 1);
+        assert!(stats.writes >= 1);
         assert_eq!(stats.half_closes, 0);
         drop(target);
         writer.join().unwrap();
