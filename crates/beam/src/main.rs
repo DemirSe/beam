@@ -194,6 +194,14 @@ async fn async_main(
         .with_context(|| format!("failed to load `{config_path}`"))?;
 
     init_logging(config.log.level);
+    if !config.limits.deprecated.is_empty() {
+        emit_operator_warning(|| {
+            tracing::warn!(
+                fields = %config.limits.deprecated.join(", "),
+                "deprecated [limits] fields are ignored"
+            );
+        });
+    }
     tracing::info!(
         worker_threads,
         max_blocking_threads,

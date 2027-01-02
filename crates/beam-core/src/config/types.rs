@@ -76,6 +76,8 @@ pub struct LimitsConfig {
     pub handshake_timeout_ms: u64,
     /// Idle timeout in milliseconds.
     pub idle_timeout_ms: u64,
+    /// Names of deprecated `[limits]` fields that were present and ignored.
+    pub deprecated: Vec<&'static str>,
 }
 
 /// Beam v2 listener configuration.
@@ -183,6 +185,12 @@ pub(crate) struct RawLimits {
     pub(crate) shutdown_drain_ms: u64,
     pub(crate) handshake_timeout_ms: u64,
     pub(crate) idle_timeout_ms: u64,
+    #[serde(default)]
+    pub(crate) max_udp_destinations: Option<u64>,
+    #[serde(default)]
+    pub(crate) max_xudp_sessions: Option<u64>,
+    #[serde(default)]
+    pub(crate) xudp_recv_buffer_bytes: Option<u64>,
 }
 
 fn default_max_preauth_per_ip() -> u32 {

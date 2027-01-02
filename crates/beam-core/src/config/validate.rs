@@ -489,6 +489,17 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
         });
     }
 
+    let mut deprecated = Vec::new();
+    if raw.max_udp_destinations.is_some() {
+        deprecated.push("max_udp_destinations");
+    }
+    if raw.max_xudp_sessions.is_some() {
+        deprecated.push("max_xudp_sessions");
+    }
+    if raw.xudp_recv_buffer_bytes.is_some() {
+        deprecated.push("xudp_recv_buffer_bytes");
+    }
+
     Ok(LimitsConfig {
         max_connections: raw.max_connections,
         max_preauth_per_ip: raw.max_preauth_per_ip,
@@ -496,6 +507,7 @@ fn validate_limits(raw: RawLimits) -> Result<LimitsConfig, ValidationError> {
         shutdown_drain_ms: raw.shutdown_drain_ms,
         handshake_timeout_ms: raw.handshake_timeout_ms,
         idle_timeout_ms: raw.idle_timeout_ms,
+        deprecated,
     })
 }
 
@@ -644,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_removed_v1_sections_and_limits() {
+    fn rejects_removed_v1_sections() {
         let base = config_toml(GOOD_KEY);
         let v1_blocks = [
             ("server", "[server]\nlisten = \"127.0.0.1:443\"\n\n"),
@@ -666,28 +678,64 @@ mod tests {
             );
         }
 
-        for removed in [
-            "max_udp_destinations = 2048\n",
-            "max_xudp_sessions = 256\n",
-            "xudp_recv_buffer_bytes = 131072\n",
-        ] {
-            let input = base.replace(
-                "max_connections = 1024\n",
-                &format!("max_connections = 1024\n{removed}"),
-            );
-            let error = Config::from_toml_str(&input).unwrap_err();
-            assert!(
-                matches!(error, ConfigError::Toml { .. }),
-                "removed limit {removed:?} must be rejected: {error}"
-            );
-        }
-
         let v1_only = "[server]\nlisten = \"127.0.0.1:443\"\n\n\
              [user]\nid = \"1b4e28ba-2fa1-4d6b-8a3c-1f9d6e2b7a0c\"\nflow = \"xtls-rprx-vision\"\n\n\
              [reality]\nprivate_key = \"ERERERERERERERERERERERERERERERERERERERERERE\"\nshort_ids = [\"deadbeefcafebabe\"]\nserver_names = [\"whatsapp.net\"]\ndest = \"whatsapp.net:443\"\n\n\
              [log]\nlevel = \"warn\"\n\n\
              [limits]\nmax_connections = 1024\nhandshake_timeout_ms = 60000\nidle_timeout_ms = 300000\n";
         let error = Config::from_toml_str(v1_only).unwrap_err();
+        assert!(matches!(error, ConfigError::Toml { .. }), "{error}");
+    }
+
+    #[test]
+    fn accepts_ignores_and_lists_deprecated_v1_limits() {
+        let base = config_toml(GOOD_KEY);
+        let cases = [
+            ("max_udp_destinations = 64\n", "max_udp_destinations"),
+            ("max_xudp_sessions = 256\n", "max_xudp_sessions"),
+            (
+                "xudp_recv_buffer_bytes = 131072\n",
+                "xudp_recv_buffer_bytes",
+            ),
+        ];
+        for (line, name) in cases {
+            let input = base.replace(
+                "max_connections = 1024\n",
+                &format!("max_connections = 1024\n{line}"),
+            );
+            let config = Config::from_toml_str(&input).expect("deprecated limit must be accepted");
+            assert_eq!(config.limits.deprecated, [name]);
+            assert_eq!(config.limits.max_connections, 1024);
+            assert_eq!(config.limits.max_preauth_per_ip, 128);
+            assert_eq!(config.limits.listen_backlog, 1024);
+            assert_eq!(config.limits.shutdown_drain_ms, 2_000);
+            assert_eq!(config.limits.handshake_timeout_ms, 60_000);
+            assert_eq!(config.limits.idle_timeout_ms, 300_000);
+        }
+
+        let all = base.replace(
+            "max_connections = 1024\n",
+            "max_connections = 1024\nmax_udp_destinations = 64\nmax_xudp_sessions = 256\nxudp_recv_buffer_bytes = 131072\n",
+        );
+        let config = Config::from_toml_str(&all).expect("all deprecated limits must be accepted");
+        assert_eq!(
+            config.limits.deprecated,
+            [
+                "max_udp_destinations",
+                "max_xudp_sessions",
+                "xudp_recv_buffer_bytes"
+            ]
+        );
+        assert!(valid_config().limits.deprecated.is_empty());
+    }
+
+    #[test]
+    fn rejects_unknown_limits() {
+        let input = config_toml(GOOD_KEY).replace(
+            "max_connections = 1024\n",
+            "max_connections = 1024\nunknown_limit = 64\n",
+        );
+        let error = Config::from_toml_str(&input).unwrap_err();
         assert!(matches!(error, ConfigError::Toml { .. }), "{error}");
     }
 

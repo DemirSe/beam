@@ -764,6 +764,37 @@ fn check_accepts_valid_example_config_and_reports_v2_only_output() {
 }
 
 #[test]
+fn check_accepts_deprecated_prod_limit_with_warning() {
+    let config = valid_example_config().replace(
+        "max_connections = 1024\n",
+        "max_connections = 1024\nmax_udp_destinations = 64\n",
+    );
+    let config_path = write_temp_config("deprecated-limit", &config, 0o600);
+    let output = Command::new(env!("CARGO_BIN_EXE_beam"))
+        .args(["--check", "--config"])
+        .arg(&config_path)
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&config_path);
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("configuration is valid"), "{stdout}");
+    assert!(
+        stderr.contains("deprecated [limits] fields are ignored")
+            && stderr.contains("max_udp_destinations"),
+        "missing deprecated limit warning: {stderr}"
+    );
+    assert!(!stderr.contains(VALID_TEST_KEY), "key in stderr: {stderr}");
+}
+
+#[test]
 fn check_accepts_v2_only_config_without_printing_secrets() {
     let config = v2_only_config("127.0.0.1:8443");
     let config_path = write_temp_config("v2-only-check", &config, 0o600);
